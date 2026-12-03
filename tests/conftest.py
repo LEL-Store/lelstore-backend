@@ -1,0 +1,86 @@
+"""Test bootstrap for the LEL Store backend.
+
+Phase 0 goal: an isolated, reproducible test session. Every required setting
+is overridden with a test value *before* the application imports, so a local
+developer's `.env` (which points at Neon) can never leak into the suite.
+
+Run:
+    docker compose -f docker-compose.test.yml up -d
+    .venv/bin/pytest
+"""
+
+import os
+
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL",
+    "postgresql://postgres:postgres@localhost:5433/lel_test",
+)
+
+# --- Override settings BEFORE core.config / main are imported ---------------
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+os.environ["ENVIRONMENT"] = "test"
+os.environ["SECRET_KEY"] = "test-secret-key-not-for-production"
+os.environ["REFRESH_SECRET_KEY"] = "test-refresh-secret-not-for-production"
+os.environ["ALGORITHM"] = "HS256"
+os.environ["ALLOWED_ORIGINS"] = '["http://localhost"]'
+os.environ["LOG_TO_CONSOLE"] = "False"
+os.environ["SEND_LOGIN_EMAIL"] = "False"
+
+# No real payment-provider credentials in tests; the client stays in mock mode.
+for _key in (
+    "FLUTTERWAVE_SECRET_KEY",
+    "FLUTTERWAVE_PUBLIC_KEY",
+    "FLUTTERWAVE_ENCRYPTION_KEY",
+    "FLUTTERWAVE_SECRET_HASH",
+):
+    os.environ[_key] = ""
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
+
+import core.model  # noqa: E402,F401  register every ORM model on Base.metadata
+from db.session import Base, get_db  # noqa: E402
+from main import app  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def engine():
+    """Create the schema once per session against the isolated test database."""
+    eng = create_engine(TEST_DATABASE_URL, future=True, pool_pre_ping=True)
+    Base.metadata.drop_all(bind=eng)
+    Base.metadata.create_all(bind=eng)
+    yield eng
+    Base.metadata.drop_all(bind=eng)
+    eng.dispose()
+
+
+@pytest.fixture()
+def db(engine):
+    """Function-scoped session; all rows are truncated after each test."""
+    Session = sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False, future=True
+    )
+    session = Session()
+    try:
+        yield session
+    finally:
+        session.rollback()
+        session.close()
+        tables = ", ".join(f'"{t.name}"' for t in Base.metadata.sorted_tables)
+        with engine.begin() as conn:
+            conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+
+
+@pytest.fixture()
+def client(db):
+    """FastAPI TestClient wired to the test session."""
+
+    def _get_db_override():
+        yield db
+
+    app.dependency_overrides[get_db] = _get_db_override
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
