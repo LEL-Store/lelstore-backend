@@ -10,11 +10,19 @@ Run:
 """
 
 import os
+import atexit
+import shutil
+import tempfile
 
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql://postgres:postgres@localhost:5433/lel_test",
 )
+
+# KYC uploads must never write into the working tree during tests.
+KYC_TEST_DIR = tempfile.mkdtemp(prefix="lel-kyc-test-")
+atexit.register(shutil.rmtree, KYC_TEST_DIR, True)
+os.environ["KYC_STORAGE_DIR"] = KYC_TEST_DIR
 
 # --- Override settings BEFORE core.config / main are imported ---------------
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL

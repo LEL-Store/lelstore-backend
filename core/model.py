@@ -212,6 +212,7 @@ class StoreProfile(Base):
         UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     approved_at = Column(TIMESTAMP, nullable=True)
+    application_submitted_at = Column(TIMESTAMP, nullable=True)
     status_reason = Column(Text, nullable=True)
 
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
@@ -241,6 +242,113 @@ class StoreProfile(Base):
     approved_by_user = relationship("User", foreign_keys=[approved_by])
     products = relationship("Product", back_populates="seller")
     payments = relationship("Payment", back_populates="seller")
+    kyc_documents = relationship(
+        "SellerKycDocument",
+        back_populates="seller",
+        cascade="all, delete-orphan",
+    )
+    status_history = relationship(
+        "SellerStatusHistory",
+        back_populates="seller",
+        cascade="all, delete-orphan",
+        order_by="SellerStatusHistory.created_at.desc()",
+    )
+
+
+# ---------------- SELLER KYC / APPROVAL ----------------
+class SellerKycRequirement(Base):
+    """Admin-configured catalog of documents a seller must upload.
+
+    Mirrors `FinancingDocumentRequirement`. `seller_type` is optional: NULL
+    means the requirement applies to every seller, otherwise only to that
+    seller type (e.g. a car-dealer licence).
+    """
+
+    __tablename__ = "seller_kyc_requirements"
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    seller_type = Column(
+        Enum("retailer", "car_dealer", "real_agent", name="seller_type"),
+        nullable=True,
+    )
+    is_required = Column(Boolean, nullable=False, default=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    display_order = Column(Integer, nullable=False, default=0)
+
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
+
+    documents = relationship("SellerKycDocument", back_populates="requirement")
+
+
+class SellerKycDocument(Base):
+    __tablename__ = "seller_kyc_documents"
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    seller_id = Column(
+        UUID,
+        ForeignKey("store_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    requirement_id = Column(
+        UUID,
+        ForeignKey("seller_kyc_requirements.id"),
+        nullable=False,
+        index=True,
+    )
+    original_filename = Column(String(255), nullable=False)
+    # Opaque key under KYC_STORAGE_DIR. Never expose this path to clients.
+    storage_key = Column(String(512), nullable=False, unique=True)
+    content_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    status = Column(
+        Enum(
+            "pending", "approved", "rejected",
+            name="kyc_document_status",
+        ),
+        nullable=False,
+        default="pending",
+    )
+    review_notes = Column(Text, nullable=True)
+    uploaded_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    reviewed_at = Column(TIMESTAMP, nullable=True)
+    reviewed_by = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    seller = relationship("StoreProfile", back_populates="kyc_documents")
+    requirement = relationship("SellerKycRequirement", back_populates="documents")
+    reviewer = relationship("User", foreign_keys=[reviewed_by])
+
+
+class SellerStatusHistory(Base):
+    """Append-only record of seller account/KYC transitions."""
+
+    __tablename__ = "seller_status_history"
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    seller_id = Column(
+        UUID,
+        ForeignKey("store_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    actor_id = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    action = Column(String(50), nullable=False)
+    from_account_status = Column(String(30), nullable=True)
+    to_account_status = Column(String(30), nullable=True)
+    from_kyc_status = Column(String(30), nullable=True)
+    to_kyc_status = Column(String(30), nullable=True)
+    reason = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+
+    seller = relationship("StoreProfile", back_populates="status_history")
+    actor = relationship("User", foreign_keys=[actor_id])
 
 
 # ---------------- CATEGORIES ----------------

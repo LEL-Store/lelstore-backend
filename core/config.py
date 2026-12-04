@@ -109,6 +109,12 @@ class Settings(BaseSettings):
     # every login (useful when users authenticate frequently from mobile).
     SEND_LOGIN_EMAIL: bool = True
 
+    # Seller KYC document storage. Files are private: there is no static mount,
+    # and downloads go through authenticated endpoints only. A relative path is
+    # resolved against the backend project root.
+    KYC_STORAGE_DIR: str = "private/kyc"
+    KYC_MAX_FILE_MB: int = 10
+
     # Logging Configuration
     LOG_LEVEL: str = "INFO"
     JSON_LOGS: bool = False

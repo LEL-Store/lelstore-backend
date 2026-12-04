@@ -26,3 +26,6 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+# Private seller KYC uploads (never commit identity documents)
+private/

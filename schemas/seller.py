@@ -1,12 +1,14 @@
-"""Seller identity schemas (phase 1).
+"""Seller identity, KYC and approval schemas.
 
-Only identity and onboarding state live here. Listing, delivery, ledger and
-payout schemas arrive in later phases.
+KYC requirements are an admin-managed catalog (mirroring the financing
+application flow): admins define which documents are required, and sellers
+upload against those requirements. Nothing about required documents is
+hardcoded per seller type.
 """
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import List, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -16,6 +18,12 @@ class SellerType(str, Enum):
     RETAILER = "retailer"
     CAR_DEALER = "car_dealer"
     REAL_AGENT = "real_agent"
+
+
+class KycDocumentStatus(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
 
 
 class RegisterSellerRequest(BaseModel):
@@ -77,11 +85,86 @@ class SellerProfileResponse(BaseModel):
     website_url: Optional[str] = None
     status_reason: Optional[str] = None
     approved_at: Optional[datetime] = None
+    application_submitted_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+# ---------------- KYC REQUIREMENTS (admin-configured) ----------------
+
+
+class SellerKycRequirementResponse(BaseModel):
+    id: UUID
+    name: str
+    description: Optional[str] = None
+    # None = applies to every seller type.
+    seller_type: Optional[str] = None
+    is_required: bool
+    is_active: bool
+    display_order: int
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class SellerKycRequirementCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=2000)
+    seller_type: Optional[SellerType] = None
+    is_required: bool = True
+    display_order: int = 0
+
+
+class SellerKycRequirementUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=2000)
+    seller_type: Optional[SellerType] = None
+    is_required: Optional[bool] = None
+    display_order: Optional[int] = None
+
+
+class SellerKycRequirementStatus(BaseModel):
+    is_active: bool
+
+
+# ---------------- KYC DOCUMENTS ----------------
+
+
+class SellerKycDocumentResponse(BaseModel):
+    id: UUID
+    seller_id: UUID
+    requirement_id: UUID
+    original_filename: str
+    content_type: str
+    size_bytes: int
+    status: str
+    review_notes: Optional[str] = None
+    uploaded_at: Optional[datetime] = None
+    reviewed_at: Optional[datetime] = None
+    requirement: Optional[SellerKycRequirementResponse] = None
+
+    class Config:
+        from_attributes = True
+
+
+class SellerKycChecklistItem(BaseModel):
+    requirement: SellerKycRequirementResponse
+    documents: List[SellerKycDocumentResponse] = []
+    satisfied: bool
+
+
+class SellerKycOverviewResponse(BaseModel):
+    account_status: str
+    kyc_status: str
+    application_submitted_at: Optional[datetime] = None
+    requirements: List[SellerKycChecklistItem] = []
+    missing_required: List[str] = []
+    can_submit: bool
 
 
 class SellerStatusResponse(BaseModel):
@@ -91,3 +174,59 @@ class SellerStatusResponse(BaseModel):
     can_sell: bool
     status_reason: Optional[str] = None
     approved_at: Optional[datetime] = None
+    application_submitted_at: Optional[datetime] = None
+    missing_documents: List[str] = []
+
+
+# ---------------- ADMIN REVIEW ----------------
+
+
+class SellerStatusHistoryResponse(BaseModel):
+    id: UUID
+    actor_id: Optional[UUID] = None
+    action: str
+    from_account_status: Optional[str] = None
+    to_account_status: Optional[str] = None
+    from_kyc_status: Optional[str] = None
+    to_kyc_status: Optional[str] = None
+    reason: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class AdminSellerListItem(BaseModel):
+    id: UUID
+    user_id: Optional[UUID] = None
+    email: str
+    full_name: Optional[str] = None
+    business_name: str
+    seller_type: str
+    account_status: str
+    kyc_status: str
+    email_verified: bool = False
+    application_submitted_at: Optional[datetime] = None
+    approved_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+
+
+class AdminSellerDetailResponse(AdminSellerListItem):
+    description: Optional[str] = None
+    contact_email: Optional[str] = None
+    contact_phone: Optional[str] = None
+    website_url: Optional[str] = None
+    status_reason: Optional[str] = None
+    documents: List[SellerKycDocumentResponse] = []
+    history: List[SellerStatusHistoryResponse] = []
+
+
+class AdminSellerListResponse(BaseModel):
+    items: List[AdminSellerListItem]
+    total: int
+    page: int
+    limit: int
+
+
+class AdminSellerActionRequest(BaseModel):
+    reason: Optional[str] = Field(None, max_length=2000)

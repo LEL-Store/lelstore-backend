@@ -28,6 +28,7 @@ from routers import (
     referrals as referrals_router,
     admin_referrals as admin_referrals_router,
     seller as seller_router,
+    admin_sellers as admin_sellers_router,
 )
 from core.config import settings
 from db.session import engine
@@ -145,6 +146,14 @@ app.include_router(
     admin_referrals_router.router, prefix="/admin/referrals", tags=["Admin"]
 )
 app.include_router(seller_router.router, prefix="/seller", tags=["Seller"])
+app.include_router(
+    admin_sellers_router.requirements_router,
+    prefix="/admin/seller-kyc-requirements",
+    tags=["Admin"],
+)
+app.include_router(
+    admin_sellers_router.router, prefix="/admin/sellers", tags=["Admin"]
+)
 
 try:
     from routers import whatsapp as whatsapp_router
