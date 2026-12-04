@@ -27,6 +27,7 @@ from routers import (
       image_search as image_search_router,
     referrals as referrals_router,
     admin_referrals as admin_referrals_router,
+    seller as seller_router,
 )
 from core.config import settings
 from db.session import engine
@@ -143,6 +144,7 @@ app.include_router(referrals_router.router, prefix="/referrals", tags=["Referral
 app.include_router(
     admin_referrals_router.router, prefix="/admin/referrals", tags=["Admin"]
 )
+app.include_router(seller_router.router, prefix="/seller", tags=["Seller"])
 
 try:
     from routers import whatsapp as whatsapp_router

@@ -26,6 +26,11 @@ os.environ["ALLOWED_ORIGINS"] = '["http://localhost"]'
 os.environ["LOG_TO_CONSOLE"] = "False"
 os.environ["SEND_LOGIN_EMAIL"] = "False"
 
+# Anti-bot must be inert in tests: no Turnstile secret, no mobile app key.
+# Tests exercise the honeypot path explicitly; real Turnstile calls are out.
+os.environ["TURNSTILE_SECRET_KEY"] = ""
+os.environ["MOBILE_APP_KEY"] = ""
+
 # No real payment-provider credentials in tests; the client stays in mock mode.
 for _key in (
     "FLUTTERWAVE_SECRET_KEY",
@@ -43,6 +48,11 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 import core.model  # noqa: E402,F401  register every ORM model on Base.metadata
 from db.session import Base, get_db  # noqa: E402
 from main import app  # noqa: E402
+from core import rate_limit  # noqa: E402
+
+# Auth rate limits (3 signups/minute/IP) would make the suite order-dependent.
+# Rate limiting has its own unit coverage; disable the middleware rules here.
+rate_limit.RULES.clear()
 
 
 @pytest.fixture(scope="session")

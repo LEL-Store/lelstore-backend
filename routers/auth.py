@@ -36,7 +36,9 @@ from schemas.auth import (
     SendVerificationRequest,
     RequestPasswordResetRequest,
     GoogleAuthRequest,
+    UserRole,
 )
+from schemas.seller import RegisterSellerRequest
 from google.oauth2 import id_token as google_id_token
 from google.auth.transport import requests as google_requests
 from sqlalchemy.exc import IntegrityError
@@ -62,6 +64,76 @@ def generate_tokens(db: Session, user_id: str, role: str):
         user_data, timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     )
     return access_token, refresh_token
+
+
+def _enforce_signup_antibot(body, request: Request, flow: str) -> str | None:
+    """Shared anti-bot gate for public signups.
+
+    Runs before any DB write. Returns the client IP (for referral attribution).
+    """
+    if (body.website or "").strip():
+        # Honeypot filled -> silent bot rejection (generic error, no oracle).
+        auth_logger.warning(f"Bot signup blocked (honeypot/{flow}): {body.email}")
+        raise HTTPException(status_code=400, detail="Registration failed")
+
+    from core.antibot import is_disposable_email, verify_turnstile_token
+
+    if is_disposable_email(body.email):
+        auth_logger.warning(f"Bot signup blocked (disposable domain/{flow}): {body.email}")
+        raise HTTPException(
+            status_code=400,
+            detail="Please sign up with a permanent email address",
+        )
+
+    forwarded = request.headers.get("x-forwarded-for")
+    client_ip = (
+        forwarded.split(",")[0].strip()
+        if forwarded
+        else (request.client.host if request.client else None)
+    )
+
+    # Mobile exemption: the native app cannot render the Turnstile widget, so
+    # it authenticates with X-App-Platform + X-App-Key instead. The key is
+    # obfuscation, not proof — the Redis per-IP rate limit is the real control.
+    import secrets as _secrets
+
+    _platform = (request.headers.get("x-app-platform") or "").strip().lower()
+    _app_key = (request.headers.get("x-app-key") or "").strip()
+    _expected_key = (settings.MOBILE_APP_KEY or "").strip()
+    is_mobile_exempt = (
+        _platform in ("android", "ios")
+        and bool(_expected_key)
+        and bool(_app_key)
+        and _secrets.compare_digest(_app_key, _expected_key)
+    )
+
+    if is_mobile_exempt:
+        try:
+            from core.redis_client import redis_client as _redis
+
+            _rl_key = f"mobile_signup:{client_ip or 'unknown'}"
+            _attempts = _redis.incr(_rl_key)
+            if _attempts == 1:
+                _redis.expire(_rl_key, 3600)
+            if _attempts is not None and _attempts > 5:
+                auth_logger.warning(
+                    f"Bot signup blocked (mobile rate limit/{flow}): {body.email}"
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many signup attempts. Please try again later.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass  # fail-open so auth never breaks on Redis outage
+    elif not verify_turnstile_token(body.turnstile_token, client_ip):
+        auth_logger.warning(f"Bot signup blocked (turnstile/{flow}): {body.email}")
+        raise HTTPException(
+            status_code=400, detail="Bot verification failed. Please try again."
+        )
+
+    return client_ip
 
 
 # ---------------- AUTHENTICATION ---------------- #
@@ -291,58 +363,7 @@ def register_customer(body: RegisterRequest, request: Request, db: Session = Dep
         auth_logger.info(f"Customer registration attempt: {body.email}")
 
         # --- Anti-bot gates (fail fast, before any DB write) ---
-        if (body.website or "").strip():
-            # Honeypot filled -> silent bot rejection (generic error, no oracle).
-            auth_logger.warning(f"Bot signup blocked (honeypot): {body.email}")
-            raise HTTPException(status_code=400, detail="Registration failed")
-        from core.antibot import is_disposable_email, verify_turnstile_token
-
-        if is_disposable_email(body.email):
-            auth_logger.warning(f"Bot signup blocked (disposable domain): {body.email}")
-            raise HTTPException(
-                status_code=400,
-                detail="Please sign up with a permanent email address",
-            )
-        forwarded = request.headers.get("x-forwarded-for")
-        client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else None)
-
-        # Mobile exemption: the native app cannot render the Turnstile
-        # widget, so it authenticates with X-App-Platform + X-App-Key
-        # instead. The key is obfuscation, not proof — the Redis per-IP
-        # rate limit below is the real abuse control.
-        import secrets as _secrets
-
-        _platform = (request.headers.get("x-app-platform") or "").strip().lower()
-        _app_key = (request.headers.get("x-app-key") or "").strip()
-        _expected_key = (settings.MOBILE_APP_KEY or "").strip()
-        is_mobile_exempt = (
-            _platform in ("android", "ios")
-            and bool(_expected_key)
-            and bool(_app_key)
-            and _secrets.compare_digest(_app_key, _expected_key)
-        )
-
-        if is_mobile_exempt:
-            try:
-                from core.redis_client import redis_client as _redis
-
-                _rl_key = f"mobile_signup:{client_ip or 'unknown'}"
-                _attempts = _redis.incr(_rl_key)
-                if _attempts == 1:
-                    _redis.expire(_rl_key, 3600)
-                if _attempts is not None and _attempts > 5:
-                    auth_logger.warning(f"Bot signup blocked (mobile rate limit): {body.email}")
-                    raise HTTPException(
-                        status_code=429,
-                        detail="Too many signup attempts. Please try again later.",
-                    )
-            except HTTPException:
-                raise
-            except Exception:
-                pass  # fail-open so auth never breaks on Redis outage
-        elif not verify_turnstile_token(body.turnstile_token, client_ip):
-            auth_logger.warning(f"Bot signup blocked (turnstile): {body.email}")
-            raise HTTPException(status_code=400, detail="Bot verification failed. Please try again.")
+        client_ip = _enforce_signup_antibot(body, request, "customer")
 
         user_id = auth_service.create_user(
             db,
@@ -395,6 +416,85 @@ def register_customer(body: RegisterRequest, request: Request, db: Session = Dep
         log_error(
             auth_logger,
             f"Customer registration failed for {body.email}",
+            e,
+            email=body.email,
+        )
+        raise HTTPException(status_code=500, detail="Registration failed")
+
+
+@router.post("/register/seller", response_model=TokenResponse, status_code=201)
+def register_seller(
+    body: RegisterSellerRequest, request: Request, db: Session = Depends(get_db)
+):
+    """Register an independent seller and return tokens immediately.
+
+    The account is created `pending` with KYC `not_submitted`; the seller can
+    sign in and complete onboarding, but cannot sell until an admin approves.
+    Email verification is enforced at the KYC submission step (phase 2), not
+    here, so signup stays consistent with customer signup.
+    """
+    try:
+        auth_logger.info(f"Seller registration attempt: {body.email}")
+
+        client_ip = _enforce_signup_antibot(body, request, "seller")
+
+        user_id = auth_service.create_user(
+            db,
+            body.email,
+            body.password,
+            UserRole.SELLER,
+            body.full_name,
+            body.phone,
+            body.bio,
+            referral_code=body.referral_code,
+            device_id=body.device_id,
+            client_ip=client_ip,
+            seller_type=body.seller_type.value,
+            seller_profile={
+                "business_name": body.business_name,
+                "description": body.description,
+                "contact_email": body.contact_email,
+                "contact_phone": body.contact_phone,
+                "website_url": body.website_url,
+            },
+        )
+
+        log_auth_event(
+            auth_logger,
+            "seller_registration",
+            email=body.email,
+            user_id=user_id,
+            success=True,
+            user_role="seller",
+        )
+
+        access_token, refresh_token = generate_tokens(db, user_id, "seller")
+        return TokenResponse(access_token=access_token, refresh_token=refresh_token)
+
+    except IntegrityError:
+        db.rollback()
+        log_auth_event(
+            auth_logger,
+            "seller_registration_failed",
+            email=body.email,
+            success=False,
+            reason="Email already registered",
+        )
+        raise HTTPException(status_code=400, detail="Email already registered")
+    except HTTPException as e:
+        log_auth_event(
+            auth_logger,
+            "seller_registration_failed",
+            email=body.email,
+            success=False,
+            reason=str(e.detail),
+        )
+        raise
+    except Exception as e:
+        db.rollback()
+        log_error(
+            auth_logger,
+            f"Seller registration failed for {body.email}",
             e,
             email=body.email,
         )

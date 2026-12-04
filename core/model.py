@@ -2,7 +2,7 @@ from db.session import Base
 from sqlalchemy import (
     Column, String, UUID, Text, Date, Integer, DECIMAL,
     TIMESTAMP, func, Enum, ForeignKey, Boolean, Numeric, JSON,
-    UniqueConstraint, CheckConstraint, Index
+    UniqueConstraint, CheckConstraint, Index, text
 )
 from sqlalchemy.orm import relationship
 
@@ -17,7 +17,7 @@ class User(Base):
     email = Column(String(255), unique=True, index=True, nullable=False)
     hashed_password = Column(String(255), nullable=True)
     google_id = Column(String(255), unique=True, index=True, nullable=True)
-    role = Column(Enum("customer", "admin",
+    role = Column(Enum("customer", "seller", "admin",
                   name="user_roles"), default="customer")
     
     # Email verification
@@ -41,6 +41,13 @@ class User(Base):
 
     # Relationships
     profile = relationship("Profile", back_populates="user", uselist=False)
+    seller_profile = relationship(
+        "StoreProfile",
+        back_populates="user",
+        foreign_keys="StoreProfile.user_id",
+        uselist=False,
+    )
+
     @property
     def name(self):
         if self.profile and self.profile.name:
@@ -166,7 +173,7 @@ class Profile(Base):
     stats = relationship("Stats", back_populates="user", uselist=False)
 
 
-# ---------------- STORE PROFILE (single-vendor) ----------------
+# ---------------- STORE PROFILE (main store + independent sellers) ----------------
 class StoreProfile(Base):
     __tablename__ = "store_profiles"
 
@@ -177,10 +184,61 @@ class StoreProfile(Base):
     contact_phone = Column(String(50), nullable=True)
     website_url = Column(Text, nullable=True)
 
+    # Seller identity. The main LEL Store row has no user, no seller_type and
+    # is flagged `is_main_store`; independent sellers have all of the below.
+    user_id = Column(
+        UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    seller_type = Column(
+        Enum("retailer", "car_dealer", "real_agent", name="seller_type"),
+        nullable=True,
+    )
+    account_status = Column(
+        Enum(
+            "pending", "active", "suspended", "banned", "rejected",
+            name="seller_account_status",
+        ),
+        nullable=True,
+    )
+    kyc_status = Column(
+        Enum(
+            "not_submitted", "pending", "approved", "rejected",
+            name="seller_kyc_status",
+        ),
+        nullable=True,
+    )
+    is_main_store = Column(Boolean, nullable=False, default=False, server_default="false")
+    approved_by = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_at = Column(TIMESTAMP, nullable=True)
+    status_reason = Column(Text, nullable=True)
+
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
+    __table_args__ = (
+        CheckConstraint(
+            "(is_main_store IS TRUE AND user_id IS NULL) OR "
+            "(is_main_store IS FALSE AND user_id IS NOT NULL "
+            "AND seller_type IS NOT NULL AND account_status IS NOT NULL "
+            "AND kyc_status IS NOT NULL)",
+            name="ck_store_profiles_seller_shape",
+        ),
+        Index("uq_store_profiles_user_id", "user_id", unique=True),
+        Index(
+            "uq_store_profiles_main_store",
+            "is_main_store",
+            unique=True,
+            postgresql_where=text("is_main_store IS TRUE"),
+        ),
+    )
+
     # Relationships
+    user = relationship(
+        "User", back_populates="seller_profile", foreign_keys=[user_id]
+    )
+    approved_by_user = relationship("User", foreign_keys=[approved_by])
     products = relationship("Product", back_populates="seller")
     payments = relationship("Payment", back_populates="seller")
 
