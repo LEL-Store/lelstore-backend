@@ -97,6 +97,35 @@ def require_active_seller(
     return require_seller_account(db, user["id"], active_only=True)
 
 
+SELLER_TYPE_LABELS = {
+    "retailer": "retailer",
+    "car_dealer": "car dealer",
+    "real_agent": "real estate agent",
+}
+
+
+def require_seller_type(*allowed_types: str):
+    """Dependency factory: an active seller of one of `allowed_types`.
+
+    Seller types are exclusive: retailers list products, car dealers list
+    cars, and real estate agents list properties. Listing ownership always
+    comes from this profile, never from a request body.
+    """
+
+    def dependency(seller: StoreProfile = Depends(require_active_seller)):
+        if seller.seller_type not in allowed_types:
+            wanted = " or ".join(
+                SELLER_TYPE_LABELS.get(t, t) for t in allowed_types
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"This action is only available to {wanted} accounts",
+            )
+        return seller
+
+    return dependency
+
+
 # Backwards-compatible alias for call sites that predate the multi-vendor
 # work. Remove once every import has moved to `get_main_store_id`.
 get_store_id = get_main_store_id

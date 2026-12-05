@@ -817,7 +817,7 @@ class Property(Base):
 
     listing_type = Column(Enum("sale", "rental", "professional", name="listing_type"), default="sale")
     status = Column(Enum("available", "pending_inspection", "property_inspected", "awaiting_payment", 
-                        "reserved", "sold", "rented", "under_financing", "acquired", name="property_status"), default="available")
+                        "reserved", "sold", "rented", "under_financing", "acquired", "disabled", name="property_status"), default="available")
     
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())

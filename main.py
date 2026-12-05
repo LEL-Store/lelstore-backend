@@ -28,7 +28,9 @@ from routers import (
     referrals as referrals_router,
     admin_referrals as admin_referrals_router,
     seller as seller_router,
+    seller_listings as seller_listings_router,
     admin_sellers as admin_sellers_router,
+    admin_listings as admin_listings_router,
 )
 from core.config import settings
 from db.session import engine
@@ -153,6 +155,12 @@ app.include_router(
 )
 app.include_router(
     admin_sellers_router.router, prefix="/admin/sellers", tags=["Admin"]
+)
+app.include_router(
+    seller_listings_router.router, prefix="/seller", tags=["Seller Listings"]
+)
+app.include_router(
+    admin_listings_router.router, prefix="/admin/listings", tags=["Admin Listings"]
 )
 
 try:

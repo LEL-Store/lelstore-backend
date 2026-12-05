@@ -39,6 +39,12 @@ os.environ["SEND_LOGIN_EMAIL"] = "False"
 os.environ["TURNSTILE_SECRET_KEY"] = ""
 os.environ["MOBILE_APP_KEY"] = ""
 
+# Never touch a remote Redis from tests. With no local Redis the cache layer
+# fails open immediately (connection refused) instead of waiting on the
+# production URL in `.env`.
+os.environ["REDIS_URL"] = "redis://localhost:6379/0"
+os.environ["REDIS_PASSWORD"] = ""
+
 # No real payment-provider credentials in tests; the client stays in mock mode.
 for _key in (
     "FLUTTERWAVE_SECRET_KEY",
@@ -61,6 +67,22 @@ from core import rate_limit  # noqa: E402
 # Auth rate limits (3 signups/minute/IP) would make the suite order-dependent.
 # Rate limiting has its own unit coverage; disable the middleware rules here.
 rate_limit.RULES.clear()
+
+# Notifications enqueue email/push through Celery. There is no broker in the
+# test environment, and Celery's Redis retry loop would add ~20s per
+# notification. Make task dispatch a no-op; notification rows still persist.
+from core import tasks as _tasks  # noqa: E402
+
+
+def _discard(*args, **kwargs):
+    return None
+
+
+for _name in dir(_tasks):
+    _task = getattr(_tasks, _name)
+    if hasattr(_task, "delay") and hasattr(_task, "apply_async"):
+        _task.delay = _discard
+        _task.apply_async = _discard
 
 
 @pytest.fixture(scope="session")
