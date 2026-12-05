@@ -253,6 +253,62 @@ class StoreProfile(Base):
         cascade="all, delete-orphan",
         order_by="SellerStatusHistory.created_at.desc()",
     )
+    delivery_states = relationship(
+        "SellerDeliveryState",
+        back_populates="seller",
+        cascade="all, delete-orphan",
+    )
+
+
+# ---------------- SELLER DELIVERY ----------------
+class SellerDeliveryState(Base):
+    """A seller's own delivery coverage and price for one Nigerian state.
+
+    This is deliberately separate from `DeliveryState`, which belongs to the
+    main LEL Store. A seller is served only in states they explicitly
+    configured and left active, at their own price; there is no fallback to
+    main-store prices and no main-store free-delivery rule.
+
+    `delivery_price` may be NULL only while the state is inactive (the plan's
+    "not served" row). Activating a state requires a price.
+    """
+
+    __tablename__ = "seller_delivery_states"
+    __table_args__ = (
+        UniqueConstraint(
+            "seller_id", "state_name", name="uq_seller_delivery_state"
+        ),
+        CheckConstraint(
+            "is_active IS FALSE OR delivery_price IS NOT NULL",
+            name="ck_seller_delivery_active_price",
+        ),
+        CheckConstraint(
+            "delivery_price IS NULL OR delivery_price >= 0",
+            name="ck_seller_delivery_price_non_negative",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    seller_id = Column(
+        UUID,
+        ForeignKey("store_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # Canonical Nigerian state name (e.g. "Lagos", "FCT"); validated in
+    # `core/nigeria_states.py` so coverage can be compared reliably.
+    state_name = Column(String(100), nullable=False)
+    delivery_price = Column(Numeric(15, 2), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    updated_at = Column(
+        TIMESTAMP,
+        server_default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
+    )
+
+    seller = relationship("StoreProfile", back_populates="delivery_states")
 
 
 # ---------------- SELLER KYC / APPROVAL ----------------
