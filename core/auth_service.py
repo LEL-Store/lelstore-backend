@@ -8,7 +8,12 @@ from fastapi import HTTPException, status
 from core.model import User, Profile, StoreProfile
 from core.auth import hashpassword, verify_password
 from core.password_policy import PasswordPolicy, validate_password_change
-from schemas.auth import UserRole, UserProfileResponse, CustomerProfileResponse
+from schemas.auth import (
+    UserRole,
+    UserProfileResponse,
+    CustomerProfileResponse,
+    SellerProfileResponse,
+)
 from core.notifications_service import create_notification
 from core.system_settings_service import system_settings_service
 
@@ -87,7 +92,7 @@ class AuthService:
                     contact_phone=seller_profile.get("contact_phone") or phone,
                     website_url=seller_profile.get("website_url"),
                     account_status="pending",
-                    kyc_status="not_submitted",
+                    kyc_status="pending",
                     is_main_store=False,
                 )
             )

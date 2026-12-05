@@ -8,7 +8,7 @@ Make sure you have the following installed:
 - Python 3.8+
 - Virtual environment activated
 - All dependencies installed (`pip install -r requirements.txt`)
-- PostgreSQL running
+- Access to the external PostgreSQL database (`DATABASE_URL` in `.env`)
 - Redis running (for Celery)
 
 ## 🛠️ Available Commands
@@ -105,8 +105,8 @@ Once started, you can access:
 
 3. **Database connection error**
    ```bash
-   # Make sure PostgreSQL is running
-   sudo systemctl start postgresql
+   # Check DATABASE_URL in .env and that the external database is reachable
+   psql "$DATABASE_URL" -c 'select 1'
    ```
 
 4. **Permission denied on scripts**
@@ -122,15 +122,21 @@ Once started, you can access:
 
 ## 📝 Environment Variables
 
-Make sure these environment variables are set:
-```bash
-export DATABASE_URL="postgresql://user:password@localhost:5432/alhaq"
-export REDIS_URL="redis://localhost:6379"
-export SECRET_KEY="your-secret-key"
-export FLUTTERWAVE_SECRET_KEY="your-flutterwave-secret-key"
-export FLUTTERWAVE_PUBLIC_KEY="your-flutterwave-public-key"
-export FLUTTERWAVE_ENCRYPTION_KEY="your-flutterwave-encryption-key"
-export FLUTTERWAVE_SECRET_HASH="your-webhook-secret-hash"
+Configuration lives in `.env` (the app loads it via `core/config.py`). Do not
+export these manually — a stray shell value overrides `.env` and can point the
+app at the wrong database.
+
+Key variables:
+```dotenv
+# External PostgreSQL — never a localhost instance
+DATABASE_URL="postgresql://user:password@host:5432/dbname"
+REDIS_URL="redis://localhost:6379"
+SECRET_KEY="your-secret-key"
+GOOGLE_CLIENT_ID="your-google-web-client-id"
+FLUTTERWAVE_SECRET_KEY="your-flutterwave-secret-key"
+FLUTTERWAVE_PUBLIC_KEY="your-flutterwave-public-key"
+FLUTTERWAVE_ENCRYPTION_KEY="your-flutterwave-encryption-key"
+FLUTTERWAVE_SECRET_HASH="your-webhook-secret-hash"
 ```
 
 ## 🚀 Quick Start

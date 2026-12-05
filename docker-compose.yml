@@ -37,6 +37,10 @@ services:
 
   celery:
     image: lel-store-backend:latest
+    # Reuse the image built by the `api` service. Without this Compose tries to
+    # pull `lel-store-backend:latest` from Docker Hub and fails with
+    # "pull access denied" because that repository does not exist.
+    pull_policy: never
     container_name: lel-store-celery
     restart: unless-stopped
     init: true
@@ -68,6 +72,8 @@ services:
 
   celery-beat:
     image: lel-store-backend:latest
+    # Same as `celery`: use the locally built image, never contact a registry.
+    pull_policy: never
     container_name: lel-store-celery-beat
     restart: unless-stopped
     init: true
