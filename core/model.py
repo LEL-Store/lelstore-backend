@@ -202,7 +202,7 @@ class StoreProfile(Base):
     )
     kyc_status = Column(
         Enum(
-            "not_submitted", "pending", "approved", "rejected",
+            "pending", "approved", "rejected",
             name="seller_kyc_status",
         ),
         nullable=True,

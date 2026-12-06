@@ -61,7 +61,8 @@ def test_seller_registration_creates_pending_account(client, db):
     assert store.business_name == "Ada's Gadgets"
     assert store.seller_type == "retailer"
     assert store.account_status == "pending"
-    assert store.kyc_status == "not_submitted"
+    assert store.kyc_status == "pending"
+    assert store.application_submitted_at is None
     assert store.is_main_store is False
 
 
@@ -173,12 +174,14 @@ def test_seller_cannot_change_type_or_approval_status(client, db):
     assert update.json()["business_name"] == "Renamed Store"
     assert update.json()["seller_type"] == "retailer"
     assert update.json()["account_status"] == "pending"
-    assert update.json()["kyc_status"] == "not_submitted"
+    assert update.json()["kyc_status"] == "pending"
+    assert update.json()["application_submitted_at"] is None
 
     _, store = _seller_for(db, email)
     assert store.seller_type == "retailer"
     assert store.account_status == "pending"
-    assert store.kyc_status == "not_submitted"
+    assert store.kyc_status == "pending"
+    assert store.application_submitted_at is None
 
 
 def test_seller_status_reports_cannot_sell_until_active(client):

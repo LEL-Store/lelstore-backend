@@ -313,6 +313,24 @@ def test_delete_document_only_before_submission(client, db):
 # ---------------- Admin review ----------------
 
 
+def test_admin_cannot_approve_before_kyc_submission(client, db):
+    admin = _admin_token(db)
+    _requirement(client, admin)
+    token, seller_id, _ = _register(client)
+
+    response = client.post(
+        f"/admin/sellers/{seller_id}/approve", headers=_auth(admin), json={}
+    )
+    assert response.status_code == 409
+    assert "submitted application" in response.json()["message"].lower()
+
+    # The same seller can still upload documents and submit normally.
+    requirement_id = client.get(
+        "/seller/kyc", headers=_auth(token)
+    ).json()["requirements"][0]["requirement"]["id"]
+    assert _upload(client, token, requirement_id).status_code == 201
+
+
 def test_admin_approves_seller(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)

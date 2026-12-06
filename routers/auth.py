@@ -428,8 +428,9 @@ def register_seller(
 ):
     """Register an independent seller and return tokens immediately.
 
-    The account is created `pending` with KYC `not_submitted`; the seller can
-    sign in and complete onboarding, but cannot sell until an admin approves.
+    The account is created `pending` with KYC `pending` and no submission
+    timestamp; the seller can sign in and complete onboarding, but cannot sell
+    until an admin approves.
     Email verification is enforced at the KYC submission step (phase 2), not
     here, so signup stays consistent with customer signup.
     """

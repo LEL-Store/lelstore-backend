@@ -41,7 +41,8 @@ class AuthService:
 
         Sellers are created with a `StoreProfile` in the same transaction, so a
         half-registered seller can never exist. The account starts `pending`
-        with `not_submitted` KYC; an admin must approve it before it can sell.
+        with `pending` KYC and no submission timestamp; an admin must approve it
+        before it can sell.
 
         Returns user ID
         """
@@ -92,7 +93,7 @@ class AuthService:
                     contact_phone=seller_profile.get("contact_phone") or phone,
                     website_url=seller_profile.get("website_url"),
                     account_status="pending",
-                    kyc_status="not_submitted",
+                    kyc_status="pending",
                     is_main_store=False,
                 )
             )

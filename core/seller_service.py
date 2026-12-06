@@ -7,8 +7,10 @@ like financing document requirements. This service owns the state machine:
     pending -> rejected -> pending (after fixes/resubmission)
     any     -> banned
 
-KYC status moves `not_submitted -> pending -> approved/rejected`, and a
-rejected seller can resubmit after correcting documents.
+KYC status is `pending` before review, then `approved` or `rejected`. The
+`application_submitted_at` timestamp distinguishes a seller who has not
+submitted yet (`pending`, no timestamp) from one under review (`pending`, with
+a timestamp). A rejected seller can resubmit after correcting documents.
 """
 
 from datetime import datetime
@@ -37,7 +39,12 @@ from schemas.seller import (
 
 # Account states in which KYC documents are editable.
 EDITABLE_ACCOUNT_STATUSES = ("pending", "rejected")
-EDITABLE_KYC_STATUSES = ("not_submitted", "rejected")
+EDITABLE_KYC_STATUSES = ("pending", "rejected")
+
+
+def _awaiting_review(seller: StoreProfile) -> bool:
+    """True once a pending application has actually been submitted."""
+    return seller.kyc_status == "pending" and seller.application_submitted_at is not None
 
 
 class SellerService:
@@ -182,6 +189,7 @@ class SellerService:
         can_submit = (
             seller.account_status in EDITABLE_ACCOUNT_STATUSES
             and seller.kyc_status in EDITABLE_KYC_STATUSES
+            and not _awaiting_review(seller)
             and bool(requirements)
             and not missing
         )
@@ -217,7 +225,7 @@ class SellerService:
         return requirement
 
     def _assert_documents_editable(self, seller: StoreProfile) -> None:
-        if seller.kyc_status == "pending":
+        if _awaiting_review(seller):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="KYC is under review and cannot be edited",
@@ -293,7 +301,7 @@ class SellerService:
             db, user_id, "submit seller KYC"
         )
 
-        if seller.kyc_status == "pending":
+        if _awaiting_review(seller):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Your KYC is already under review",
@@ -376,7 +384,7 @@ class SellerService:
     def approve(
         self, db: Session, seller: StoreProfile, admin_id, reason: Optional[str] = None
     ) -> StoreProfile:
-        if seller.kyc_status != "pending" or seller.account_status != "pending":
+        if not _awaiting_review(seller) or seller.account_status != "pending":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Only a submitted application can be approved",
@@ -416,7 +424,7 @@ class SellerService:
         self, db: Session, seller: StoreProfile, admin_id, reason: str
     ) -> StoreProfile:
         reason = self._require_reason(reason)
-        if seller.kyc_status != "pending":
+        if not _awaiting_review(seller):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Only a submitted application can be rejected",
