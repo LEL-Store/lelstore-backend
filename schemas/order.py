@@ -56,7 +56,26 @@ class OrderItemResponse(BaseModel):
     quantity: int
     price: float
     status: str = "pending"  # Item-level status
+    fulfillment_group_id: Optional[UUID4] = None
     product: ProductResponse  # 👈 full product nested
+
+    class Config:
+        from_attributes = True
+
+
+# ---------------- FULFILLMENT GROUPS -----------------
+class FulfillmentGroupResponse(BaseModel):
+    """One seller's slice of an order (phase 6 mixed-cart checkout)."""
+
+    id: UUID4
+    seller_id: UUID4
+    seller_name: Optional[str] = None
+    is_main_store: bool = False
+    subtotal: float
+    delivery_fee: float
+    delivery_policy: str
+    delivery_state: Optional[str] = None
+    status: str
 
     class Config:
         from_attributes = True
@@ -104,6 +123,7 @@ class OrderResponse(BaseModel):
     buyer: UserResponse
     delivery_addr: Optional[AddressResponse] = None
     order_items: List[OrderItemResponse]
+    fulfillment_groups: List[FulfillmentGroupResponse] = []
     formatted_payments: Optional[List[dict]] = None  # Payment information
     installment: Optional[OrderInstallmentSummary] = None
 

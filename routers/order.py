@@ -15,6 +15,7 @@ from datetime import date
 from uuid import UUID,  uuid4
 from core.logging_config import get_logger, log_error
 from core.system_settings_service import system_settings_service
+from core.fulfillment_service import fulfillment_service
 
 # Get logger for orders routes
 orders_logger = get_logger("routers.orders")
@@ -163,7 +164,10 @@ async def create_order_item(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Product is not available for purchase"
         )
-    
+
+    # Independent sellers must be approved and active to receive orders.
+    fulfillment_service.assert_product_sellable(product)
+
     # Validate stock availability
     if product.stock_quantity < payload.quantity:
         raise HTTPException(

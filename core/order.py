@@ -1,4 +1,4 @@
-from core.model import Order, OrderItem, Profile, User
+from core.model import Order, OrderItem, Profile, User, OrderFulfillmentGroup
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import UUID, func
 from typing import List, Optional, Tuple, Dict
@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 # Import notification utilities
 from core.notification_utils import send_order_notification
 from core.order_installment_service import order_installment_service
+from core.fulfillment_service import fulfillment_service
 
 
 class OrderService:
@@ -36,6 +37,9 @@ class OrderService:
         return query.options(
             joinedload(Order.buyer),
             joinedload(Order.order_items).joinedload(OrderItem.product),
+            joinedload(Order.fulfillment_groups).joinedload(
+                OrderFulfillmentGroup.seller
+            ),
             joinedload(Order.delivery_addr),
             joinedload(Order.payments),
         )
@@ -340,7 +344,7 @@ class OrderService:
 
                 # Recalculate order total (preserve delivery_fee)
                 db.refresh(order)
-                self._recompute_order_total(order)
+                fulfillment_service.reconcile_after_item_change(db, order)
                 db.commit()  # Commit the changes to persist the total_amount update
                 db.refresh(order)
                 return order
@@ -401,9 +405,10 @@ class OrderService:
                 # Update quantity
                 order_item.quantity = quantity
 
-                # Recalculate order total using loaded relationship (preserve delivery_fee)
+                # Recalculate totals; this also refreshes the item's group
+                # subtotal and drops any group that became empty.
                 order = order_item.order
-                self._recompute_order_total(order)
+                fulfillment_service.reconcile_after_item_change(db, order)
 
                 db.commit()  # Commit the changes to persist the total_amount update
                 db.refresh(order)  # refresh with latest DB state
@@ -484,8 +489,8 @@ class OrderService:
                     db.delete(order)
                     return "ORDER_DELETED"
 
-                # Otherwise recalc total with proper decimal handling (preserve delivery_fee)
-                self._recompute_order_total(order)
+                # Otherwise recalc items + remaining group delivery fees
+                fulfillment_service.reconcile_after_item_change(db, order)
 
                 db.commit()  # Commit the changes to persist the total_amount update
                 db.refresh(order)
@@ -581,6 +586,10 @@ class OrderService:
                 logger.info(f"Updated item {item.id} status from {old_item_status} to {new_status}")
 
             db.flush()
+
+            # Keep the per-seller fulfilment groups aligned with the new
+            # concrete status. Order-level partial states are ignored here.
+            fulfillment_service.sync_group_status(db, order_id, new_status)
 
             logger.info(f"Updated {items_updated} order items to status {new_status} for order {order_id}")
 

@@ -17,10 +17,10 @@ from schemas.checkout import (
     OrderConfirmation,
     OrderConfirmationResponse
 )
-from schemas.order import OrderResponse
+from schemas.order import OrderResponse, FulfillmentGroupResponse
 from core.notifications_service import create_notification
 from core.system_settings_service import system_settings_service
-from core.delivery_service import resolve_delivery_fee
+from core.fulfillment_service import fulfillment_service
 
 router = APIRouter()
 
@@ -72,7 +72,11 @@ async def get_checkout_summary(
         message="Checkout summary retrieved successfully",
         data={
             "order": OrderResponse.model_validate(pending_order).model_dump(by_alias=True),
-            "summary": summary.model_dump()
+            "summary": summary.model_dump(),
+            "fulfillment_groups": [
+                FulfillmentGroupResponse.model_validate(group).model_dump()
+                for group in (pending_order.fulfillment_groups or [])
+            ],
         }
     )
 
@@ -100,51 +104,58 @@ async def process_checkout(
         )
     
     items_subtotal = _items_subtotal(pending_order)
-    delivery_fee = Decimal("0.00")
     settings = system_settings_service.get_or_create_settings(db)
-    
+
     if checkout_data.delivery_type == "delivery":
         if not checkout_data.delivery_address_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Delivery address is required for delivery orders"
             )
-        
+
         address = db.query(Address).options(
             joinedload(Address.delivery_state)
         ).filter(
             Address.id == checkout_data.delivery_address_id,
             Address.user_id == user["id"]
         ).first()
-        
+
         if not address:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Delivery address not found"
             )
-        
-        delivery_fee = resolve_delivery_fee(db, address)
 
         pending_order.delivery_address = checkout_data.delivery_address_id
         pending_order.pickup_location = None
         pending_order.pickup_address = None
     elif checkout_data.delivery_type == "pickup":
+        address = None
         pending_order.pickup_location = settings.store_pickup_location or "Store Location"
         pending_order.pickup_address = settings.store_pickup_address
         pending_order.delivery_address = None
-        delivery_fee = Decimal("0.00")
-    
+    else:  # pragma: no cover - CheckoutRequest already constrains this
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="delivery_type must be pickup or delivery",
+        )
+
     pending_order.delivery_type = checkout_data.delivery_type
-    pending_order.delivery_fee = delivery_fee
-    # Idempotent: always rebuild from items + fee (never +=)
-    pending_order.total_amount = items_subtotal + delivery_fee
-    
-    # Stock was already reserved when the order was created — no re-validation or deduction needed here.
-    
-    # Don't change status to processing yet - wait for payment confirmation
-    
+
+    # Phase 6: split the cart by fulfilment owner and price each group with its
+    # own delivery policy. This is the single source of truth for the total.
+    groups = fulfillment_service.rebuild_for_checkout(
+        db,
+        pending_order,
+        address=address,
+        delivery_type=checkout_data.delivery_type,
+    )
+
     db.commit()
     db.refresh(pending_order)
+
+    for group in groups:
+        db.refresh(group)
     
     # Calculate estimated delivery (7 days from now)
     estimated_delivery = (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d")
@@ -161,6 +172,10 @@ async def process_checkout(
         delivery_type=pending_order.delivery_type,
         pickup_location=pending_order.pickup_location,
         pickup_address=pending_order.pickup_address,
+        fulfillment_groups=[
+            FulfillmentGroupResponse.model_validate(group).model_dump()
+            for group in (pending_order.fulfillment_groups or [])
+        ],
     )
     
     # Create order confirmation notification (non-blocking)

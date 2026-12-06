@@ -1,7 +1,9 @@
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import List, Optional
 from uuid import UUID
 from decimal import Decimal
+
+from schemas.order import FulfillmentGroupResponse
 
 
 class CheckoutRequest(BaseModel):
@@ -33,6 +35,7 @@ class OrderConfirmation(BaseModel):
     delivery_type: Optional[str] = None
     pickup_location: Optional[str] = None
     pickup_address: Optional[str] = None
+    fulfillment_groups: List[FulfillmentGroupResponse] = []
 
 
 class OrderConfirmationResponse(BaseModel):

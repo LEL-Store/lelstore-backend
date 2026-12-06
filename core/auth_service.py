@@ -92,7 +92,7 @@ class AuthService:
                     contact_phone=seller_profile.get("contact_phone") or phone,
                     website_url=seller_profile.get("website_url"),
                     account_status="pending",
-                    kyc_status="pending",
+                    kyc_status="not_submitted",
                     is_main_store=False,
                 )
             )

@@ -18,6 +18,7 @@ from core.email_service import _ref
 from core.redis_client import redis_client
 from core.system_settings_service import system_settings_service
 from core.order_installment_service import order_installment_service
+from core.fulfillment_service import fulfillment_service
 
 logger = logging.getLogger(__name__)
 
@@ -796,6 +797,9 @@ class PaymentService:
                         db.query(OrderItem).filter(OrderItem.order_id == payment.order_id).update(
                             {"status": "paid"}, synchronize_session=False
                         )
+                        fulfillment_service.sync_group_status(
+                            db, payment.order_id, "paid"
+                        )
                         create_notification(db, {
                             "user_id": str(payment.buyer_id),
                             "type": "payment_successful",
@@ -822,6 +826,9 @@ class PaymentService:
                     else:
                         # Order stays processing while a balance remains.
                         order.status = "processing"
+                        fulfillment_service.sync_group_status(
+                            db, payment.order_id, "processing"
+                        )
                         create_notification(db, {
                             "user_id": str(payment.buyer_id),
                             "type": "installment_paid",
@@ -852,6 +859,9 @@ class PaymentService:
                     # Sync all order items to "paid"
                     db.query(OrderItem).filter(OrderItem.order_id == payment.order_id).update(
                         {"status": "paid"}, synchronize_session=False
+                    )
+                    fulfillment_service.sync_group_status(
+                        db, payment.order_id, "paid"
                     )
 
                     create_notification(db, {

@@ -524,10 +524,24 @@ class Order(Base):
     delivery_addr = relationship("Address", back_populates="orders")
     order_items = relationship(
         "OrderItem", back_populates="order", cascade="all, delete-orphan")
+    fulfillment_groups = relationship(
+        "OrderFulfillmentGroup",
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="OrderFulfillmentGroup.created_at.asc()",
+    )
     payments = relationship("Payment", back_populates="order")
 
 
 # ---------------- ORDER ITEMS ----------------
+# One shared Enum instance so both order items and fulfillment groups use the
+# exact same Postgres type (`order_item_status`) instead of creating it twice.
+ORDER_ITEM_STATUS_VALUES = (
+    "pending", "processing", "paid", "shipped", "delivered", "cancelled",
+)
+order_item_status_enum = Enum(*ORDER_ITEM_STATUS_VALUES, name="order_item_status")
+
+
 class OrderItem(Base):
     __tablename__ = "order_items"
 
@@ -539,8 +553,15 @@ class OrderItem(Base):
         "products.id", ondelete="CASCADE"), nullable=False)
     quantity = Column(Integer, nullable=False)
     price = Column(Numeric(15, 2), nullable=False)
-    status = Column(Enum("pending", "processing", "paid", "shipped", "delivered", "cancelled", 
-                        name="order_item_status"), default="pending", nullable=False)
+    status = Column(order_item_status_enum, default="pending", nullable=False)
+    # Phase 6: the seller/sub-order this line belongs to. NULL only on legacy
+    # rows created before mixed-cart checkout; new rows are always grouped.
+    fulfillment_group_id = Column(
+        UUID,
+        ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
     ), onupdate=func.current_timestamp())
@@ -548,6 +569,68 @@ class OrderItem(Base):
     # Relationships
     order = relationship("Order", back_populates="order_items")
     product = relationship("Product", back_populates="order_items")
+    fulfillment_group = relationship(
+        "OrderFulfillmentGroup", back_populates="items"
+    )
+
+
+# ---------------- FULFILLMENT GROUPS ----------------
+class OrderFulfillmentGroup(Base):
+    """One seller's (or the main store's) slice of a customer order.
+
+    A mixed cart creates one group per fulfilment owner. Each group snapshots
+    its own items subtotal, delivery fee, delivery policy and destination at
+    checkout, so later price changes never rewrite a placed order. This is the
+    unit phase 7 seller order management operates on.
+    """
+
+    __tablename__ = "order_fulfillment_groups"
+    __table_args__ = (
+        UniqueConstraint(
+            "order_id", "seller_id", name="uq_order_fulfillment_group_seller"
+        ),
+        CheckConstraint(
+            "delivery_policy IN ('main_store', 'seller', 'pickup')",
+            name="ck_fulfillment_group_delivery_policy",
+        ),
+        CheckConstraint(
+            "subtotal >= 0 AND delivery_fee >= 0",
+            name="ck_fulfillment_group_non_negative_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, index=True,
+                default=func.gen_random_uuid())
+    order_id = Column(
+        UUID, ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    seller_id = Column(
+        UUID, ForeignKey("store_profiles.id"), nullable=False, index=True
+    )
+    subtotal = Column(Numeric(15, 2), nullable=False, default=0)
+    delivery_fee = Column(Numeric(15, 2), nullable=False, default=0)
+    delivery_policy = Column(String(20), nullable=False, default="main_store")
+    delivery_state = Column(String(100), nullable=True)
+    status = Column(
+        order_item_status_enum, nullable=False, server_default="pending"
+    )
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
+    ), onupdate=func.current_timestamp())
+
+    # Relationships
+    order = relationship("Order", back_populates="fulfillment_groups")
+    seller = relationship("StoreProfile")
+    items = relationship("OrderItem", back_populates="fulfillment_group")
+
+    @property
+    def seller_name(self):
+        return self.seller.business_name if self.seller else None
+
+    @property
+    def is_main_store(self) -> bool:
+        return self.delivery_policy in ("main_store", "pickup")
 
 
 # ---------------- PAYMENTS ----------------
