@@ -454,8 +454,6 @@ def register_seller(
             seller_profile={
                 "business_name": body.business_name,
                 "description": body.description,
-                "contact_email": body.contact_email,
-                "contact_phone": body.contact_phone,
                 "website_url": body.website_url,
             },
         )

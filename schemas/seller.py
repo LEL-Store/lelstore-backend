@@ -41,8 +41,6 @@ class RegisterSellerRequest(BaseModel):
     business_name: str = Field(..., min_length=1, max_length=255)
     seller_type: SellerType
     description: Optional[str] = Field(None, max_length=2000)
-    contact_email: Optional[str] = None
-    contact_phone: Optional[str] = Field(None, min_length=10, max_length=20)
     website_url: Optional[str] = None
     bio: Optional[str] = Field(None, max_length=1000)
 
@@ -70,6 +68,13 @@ class SellerProfileUpdate(BaseModel):
         None, min_length=10, max_length=20, strip_whitespace=True
     )
     website_url: Optional[str] = None
+    store_state_id: Optional[UUID] = None
+    store_city: Optional[str] = Field(
+        None, max_length=100, strip_whitespace=True
+    )
+    store_address: Optional[str] = Field(
+        None, max_length=500, strip_whitespace=True
+    )
 
 
 class SellerProfileResponse(BaseModel):
@@ -83,6 +88,12 @@ class SellerProfileResponse(BaseModel):
     contact_email: Optional[str] = None
     contact_phone: Optional[str] = None
     website_url: Optional[str] = None
+    store_state_id: Optional[UUID] = None
+    store_state_name: Optional[str] = None
+    store_city: Optional[str] = None
+    store_address: Optional[str] = None
+    onboarding_complete: bool = False
+    onboarding_completed_at: Optional[datetime] = None
     status_reason: Optional[str] = None
     approved_at: Optional[datetime] = None
     application_submitted_at: Optional[datetime] = None
@@ -91,6 +102,43 @@ class SellerProfileResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class SellerOnboardingStateOption(BaseModel):
+    id: UUID
+    state_name: str
+    is_active: bool
+
+
+class SellerOnboardingUpdate(BaseModel):
+    """Compulsory contact and store location collected after signup."""
+
+    contact_email: str = Field(
+        ..., min_length=3, max_length=255, strip_whitespace=True
+    )
+    contact_phone: str = Field(
+        ..., min_length=10, max_length=20, strip_whitespace=True
+    )
+    store_state_id: UUID
+    store_city: str = Field(
+        ..., min_length=1, max_length=100, strip_whitespace=True
+    )
+    store_address: str = Field(
+        ..., min_length=1, max_length=500, strip_whitespace=True
+    )
+
+
+class SellerOnboardingResponse(BaseModel):
+    contact_email: Optional[str] = None
+    contact_phone: Optional[str] = None
+    store_state_id: Optional[UUID] = None
+    store_state_name: Optional[str] = None
+    store_city: Optional[str] = None
+    store_address: Optional[str] = None
+    onboarding_complete: bool = False
+    onboarding_completed_at: Optional[datetime] = None
+    missing_fields: List[str] = []
+    states: List[SellerOnboardingStateOption] = []
 
 
 # ---------------- KYC REQUIREMENTS (admin-configured) ----------------
@@ -162,6 +210,8 @@ class SellerKycOverviewResponse(BaseModel):
     account_status: str
     kyc_status: str
     application_submitted_at: Optional[datetime] = None
+    onboarding_complete: bool = False
+    missing_onboarding_fields: List[str] = []
     requirements: List[SellerKycChecklistItem] = []
     missing_required: List[str] = []
     can_submit: bool
@@ -172,6 +222,15 @@ class SellerStatusResponse(BaseModel):
     account_status: str
     kyc_status: str
     can_sell: bool
+    onboarding_complete: bool = False
+    onboarding_completed_at: Optional[datetime] = None
+    missing_onboarding_fields: List[str] = []
+    contact_email: Optional[str] = None
+    contact_phone: Optional[str] = None
+    store_state_id: Optional[UUID] = None
+    store_state_name: Optional[str] = None
+    store_city: Optional[str] = None
+    store_address: Optional[str] = None
     status_reason: Optional[str] = None
     approved_at: Optional[datetime] = None
     application_submitted_at: Optional[datetime] = None
@@ -206,6 +265,9 @@ class AdminSellerListItem(BaseModel):
     account_status: str
     kyc_status: str
     email_verified: bool = False
+    onboarding_complete: bool = False
+    store_city: Optional[str] = None
+    store_state_name: Optional[str] = None
     application_submitted_at: Optional[datetime] = None
     approved_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
@@ -216,6 +278,12 @@ class AdminSellerDetailResponse(AdminSellerListItem):
     contact_email: Optional[str] = None
     contact_phone: Optional[str] = None
     website_url: Optional[str] = None
+    store_state_id: Optional[UUID] = None
+    store_state_name: Optional[str] = None
+    store_city: Optional[str] = None
+    store_address: Optional[str] = None
+    onboarding_complete: bool = False
+    onboarding_completed_at: Optional[datetime] = None
     status_reason: Optional[str] = None
     documents: List[SellerKycDocumentResponse] = []
     history: List[SellerStatusHistoryResponse] = []

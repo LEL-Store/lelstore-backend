@@ -17,12 +17,18 @@ from sqlalchemy.orm import Session
 
 from core.kyc_storage import resolve_path
 from core.logging_config import get_logger
+from core.seller_onboarding_service import (
+    ONBOARDING_FIELDS,
+    seller_onboarding_service,
+)
 from core.seller_service import seller_service
 from core.store_service import get_current_seller
 from db.session import get_db
 from schemas.seller import (
     SellerKycDocumentResponse,
     SellerKycOverviewResponse,
+    SellerOnboardingResponse,
+    SellerOnboardingUpdate,
     SellerProfileResponse,
     SellerProfileUpdate,
     SellerStatusResponse,
@@ -30,6 +36,29 @@ from schemas.seller import (
 
 router = APIRouter()
 seller_logger = get_logger("routers.seller")
+
+
+def _status_response(db: Session, seller) -> SellerStatusResponse:
+    payload = seller_onboarding_service.payload(seller)
+    return SellerStatusResponse(
+        seller_type=seller.seller_type,
+        account_status=seller.account_status,
+        kyc_status=seller.kyc_status,
+        can_sell=seller.account_status == "active",
+        onboarding_complete=payload["onboarding_complete"],
+        onboarding_completed_at=payload["onboarding_completed_at"],
+        missing_onboarding_fields=payload["missing_fields"],
+        contact_email=payload["contact_email"],
+        contact_phone=payload["contact_phone"],
+        store_state_id=payload["store_state_id"],
+        store_state_name=payload["store_state_name"],
+        store_city=payload["store_city"],
+        store_address=payload["store_address"],
+        status_reason=seller.status_reason,
+        approved_at=seller.approved_at,
+        application_submitted_at=seller.application_submitted_at,
+        missing_documents=seller_service.missing_required(db, seller),
+    )
 
 
 @router.get("/profile", response_model=SellerProfileResponse)
@@ -56,8 +85,14 @@ def update_seller_profile(
             detail="No fields provided for update",
         )
 
+    # Onboarding fields (contact and store location) share validation and
+    # completion recalculation. Business fields are applied directly.
     for field, value in updates.items():
-        setattr(seller, field, value)
+        if field not in ONBOARDING_FIELDS:
+            setattr(seller, field, value)
+    seller_onboarding_service.apply_updates(
+        db, seller, updates, commit=False
+    )
 
     db.commit()
     db.refresh(seller)
@@ -65,21 +100,40 @@ def update_seller_profile(
     return seller
 
 
+@router.get("/onboarding", response_model=SellerOnboardingResponse)
+def get_seller_onboarding(
+    seller=Depends(get_current_seller), db: Session = Depends(get_db)
+):
+    """Return the compulsory contact/store-location step and state options."""
+    return SellerOnboardingResponse(
+        **seller_onboarding_service.payload(seller),
+        states=seller_onboarding_service.state_options(db),
+    )
+
+
+@router.put("/onboarding", response_model=SellerOnboardingResponse)
+def complete_seller_onboarding(
+    body: SellerOnboardingUpdate,
+    seller=Depends(get_current_seller),
+    db: Session = Depends(get_db),
+):
+    """Save contact details and store location, completing onboarding."""
+    seller = seller_onboarding_service.complete(
+        db, seller, body.model_dump()
+    )
+    seller_logger.info(f"Seller onboarding completed: {seller.id}")
+    return SellerOnboardingResponse(
+        **seller_onboarding_service.payload(seller),
+        states=seller_onboarding_service.state_options(db),
+    )
+
+
 @router.get("/status", response_model=SellerStatusResponse)
 def get_seller_status(
     seller=Depends(get_current_seller), db: Session = Depends(get_db)
 ):
     """Return onboarding/approval state and whether the seller can sell."""
-    return SellerStatusResponse(
-        seller_type=seller.seller_type,
-        account_status=seller.account_status,
-        kyc_status=seller.kyc_status,
-        can_sell=seller.account_status == "active",
-        status_reason=seller.status_reason,
-        approved_at=seller.approved_at,
-        application_submitted_at=seller.application_submitted_at,
-        missing_documents=seller_service.missing_required(db, seller),
-    )
+    return _status_response(db, seller)
 
 
 # ---------------- KYC ----------------
@@ -151,13 +205,4 @@ def submit_kyc_application(
 ):
     """Submit the KYC application for admin review."""
     seller = seller_service.submit_application(db, seller, seller.user_id)
-    return SellerStatusResponse(
-        seller_type=seller.seller_type,
-        account_status=seller.account_status,
-        kyc_status=seller.kyc_status,
-        can_sell=seller.account_status == "active",
-        status_reason=seller.status_reason,
-        approved_at=seller.approved_at,
-        application_submitted_at=seller.application_submitted_at,
-        missing_documents=seller_service.missing_required(db, seller),
-    )
+    return _status_response(db, seller)

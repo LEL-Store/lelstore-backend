@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from core.auth import create_access_token
 from core.config import settings
-from core.model import SellerKycDocument, User
+from core.model import DeliveryState, SellerKycDocument, User
 
 PASSWORD = "SellerPass1!"
 
@@ -26,7 +26,7 @@ def _admin_token(db):
     return create_access_token({"sub": str(user.id), "role": "admin"})
 
 
-def _register(client, seller_type="retailer", business_name="Ada Gadgets"):
+def _register(client, db, seller_type="retailer", business_name="Ada Gadgets"):
     email = f"seller-{uuid4().hex[:8]}@example.com"
     response = client.post(
         "/auth/register/seller",
@@ -42,7 +42,29 @@ def _register(client, seller_type="retailer", business_name="Ada Gadgets"):
     assert response.status_code == 201, response.text
     token = response.json()["access_token"]
     seller_id = client.get("/seller/profile", headers=_auth(token)).json()["id"]
+    _complete_onboarding(client, db, token)
     return token, seller_id, email
+
+
+def _complete_onboarding(client, db, token):
+    state = db.query(DeliveryState).filter(DeliveryState.state_name == "Lagos").first()
+    if not state:
+        state = DeliveryState(state_name="Lagos", delivery_price=1500, is_active=True)
+        db.add(state)
+        db.commit()
+        db.refresh(state)
+    response = client.put(
+        "/seller/onboarding",
+        headers=_auth(token),
+        json={
+            "contact_email": "store@example.com",
+            "contact_phone": "08012345678",
+            "store_state_id": str(state.id),
+            "store_city": "Ikeja",
+            "store_address": "1 Test Road",
+        },
+    )
+    assert response.status_code == 200, response.text
 
 
 def _verify_email(db, email):
@@ -146,8 +168,8 @@ def test_requirements_are_scoped_by_seller_type(client, db):
         client, admin, "Car dealer licence", seller_type="car_dealer", order=2
     )
 
-    retailer_token, _, _ = _register(client, "retailer")
-    dealer_token, _, _ = _register(client, "car_dealer")
+    retailer_token, _, _ = _register(client, db, "retailer")
+    dealer_token, _, _ = _register(client, db, "car_dealer")
 
     retailer = client.get("/seller/kyc", headers=_auth(retailer_token)).json()
     dealer = client.get("/seller/kyc", headers=_auth(dealer_token)).json()
@@ -162,7 +184,7 @@ def test_requirements_are_scoped_by_seller_type(client, db):
 
 
 def test_submit_requires_configured_requirements(client, db):
-    token, _, email = _register(client)
+    token, _, email = _register(client, db)
     _verify_email(db, email)
 
     response = _submit(client, token)
@@ -173,7 +195,7 @@ def test_submit_requires_configured_requirements(client, db):
 def test_submit_requires_required_documents(client, db):
     admin = _admin_token(db)
     _requirement(client, admin, "Government ID")
-    token, _, email = _register(client)
+    token, _, email = _register(client, db)
     _verify_email(db, email)
 
     response = _submit(client, token)
@@ -188,7 +210,7 @@ def test_upload_then_submit_application(client, db):
         client, admin, "Tax certificate", required=False, order=2
     )
 
-    token, seller_id, email = _register(client)
+    token, seller_id, email = _register(client, db)
     _verify_email(db, email)
 
     upload = _upload(client, token, required_id)
@@ -222,7 +244,7 @@ def test_upload_then_submit_application(client, db):
 def test_upload_rejects_disallowed_file_type(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, _, _ = _register(client)
+    token, _, _ = _register(client, db)
 
     response = _upload(
         client,
@@ -238,7 +260,7 @@ def test_upload_rejects_disallowed_file_type(client, db):
 def test_upload_rejects_oversized_file(client, db, monkeypatch):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, _, _ = _register(client)
+    token, _, _ = _register(client, db)
 
     monkeypatch.setattr(settings, "KYC_MAX_FILE_MB", 1)
     response = _upload(
@@ -254,8 +276,8 @@ def test_seller_cannot_download_another_sellers_document(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
 
-    first_token, _, _ = _register(client)
-    second_token, _, _ = _register(client)
+    first_token, _, _ = _register(client, db)
+    second_token, _, _ = _register(client, db)
     document = _upload(client, first_token, requirement_id).json()
 
     assert (
@@ -277,7 +299,7 @@ def test_seller_cannot_download_another_sellers_document(client, db):
 def test_unverified_seller_cannot_submit(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, _, _ = _register(client)
+    token, _, _ = _register(client, db)
 
     assert _upload(client, token, requirement_id).status_code == 201
 
@@ -289,7 +311,7 @@ def test_unverified_seller_cannot_submit(client, db):
 def test_delete_document_only_before_submission(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, _, email = _register(client)
+    token, _, email = _register(client, db)
     _verify_email(db, email)
 
     document = _upload(client, token, requirement_id).json()
@@ -316,7 +338,7 @@ def test_delete_document_only_before_submission(client, db):
 def test_admin_cannot_approve_before_kyc_submission(client, db):
     admin = _admin_token(db)
     _requirement(client, admin)
-    token, seller_id, _ = _register(client)
+    token, seller_id, _ = _register(client, db)
 
     response = client.post(
         f"/admin/sellers/{seller_id}/approve", headers=_auth(admin), json={}
@@ -334,7 +356,7 @@ def test_admin_cannot_approve_before_kyc_submission(client, db):
 def test_admin_approves_seller(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, seller_id, email = _register(client)
+    token, seller_id, email = _register(client, db)
     _verify_email(db, email)
     _upload(client, token, requirement_id)
     _submit(client, token)
@@ -362,7 +384,7 @@ def test_admin_approves_seller(client, db):
 def test_admin_rejects_and_seller_can_resubmit(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, seller_id, email = _register(client)
+    token, seller_id, email = _register(client, db)
     _verify_email(db, email)
     _upload(client, token, requirement_id)
     _submit(client, token)
@@ -392,7 +414,7 @@ def test_admin_rejects_and_seller_can_resubmit(client, db):
 def test_reject_requires_reason(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, seller_id, email = _register(client)
+    token, seller_id, email = _register(client, db)
     _verify_email(db, email)
     _upload(client, token, requirement_id)
     _submit(client, token)
@@ -406,7 +428,7 @@ def test_reject_requires_reason(client, db):
 def test_suspend_reinstate_ban(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, seller_id, email = _register(client)
+    token, seller_id, email = _register(client, db)
     _verify_email(db, email)
     _upload(client, token, requirement_id)
     _submit(client, token)
@@ -448,8 +470,8 @@ def test_suspend_reinstate_ban(client, db):
 
 def test_admin_lists_and_searches_sellers(client, db):
     admin = _admin_token(db)
-    _register(client, business_name="Ada Gadgets")
-    _register(client, business_name="Bola Motors", seller_type="car_dealer")
+    _register(client, db, business_name="Ada Gadgets")
+    _register(client, db, business_name="Bola Motors", seller_type="car_dealer")
 
     listed = client.get("/admin/sellers", headers=_auth(admin))
     assert listed.status_code == 200, listed.text
@@ -470,7 +492,7 @@ def test_admin_lists_and_searches_sellers(client, db):
 def test_admin_can_download_kyc_document(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, seller_id, _ = _register(client)
+    token, seller_id, _ = _register(client, db)
     content = b"%PDF-1.4\nadmin download test"
     document = _upload(client, token, requirement_id, content=content).json()
 
@@ -484,7 +506,7 @@ def test_admin_can_download_kyc_document(client, db):
 
 
 def test_non_admin_cannot_review_sellers(client, db):
-    token, seller_id, _ = _register(client)
+    token, seller_id, _ = _register(client, db)
 
     assert client.get("/admin/sellers", headers=_auth(token)).status_code == 403
     assert (
@@ -506,7 +528,7 @@ def test_non_admin_cannot_review_sellers(client, db):
 def test_admin_seller_detail_includes_documents(client, db):
     admin = _admin_token(db)
     requirement_id = _requirement(client, admin)
-    token, seller_id, _ = _register(client)
+    token, seller_id, _ = _register(client, db)
     _upload(client, token, requirement_id)
 
     detail = client.get(f"/admin/sellers/{seller_id}", headers=_auth(admin))

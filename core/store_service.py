@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from core.auth import role_required
 from core.model import StoreProfile
+from core.seller_onboarding_service import seller_onboarding_service
 from db.session import get_db
 
 
@@ -97,6 +98,16 @@ def require_active_seller(
     return require_seller_account(db, user["id"], active_only=True)
 
 
+def require_onboarded_active_seller(
+    seller: StoreProfile = Depends(require_active_seller),
+) -> StoreProfile:
+    """Dependency: active seller who has completed compulsory onboarding."""
+    seller_onboarding_service.require_complete(
+        seller, action="change listings or delivery coverage"
+    )
+    return seller
+
+
 SELLER_TYPE_LABELS = {
     "retailer": "retailer",
     "car_dealer": "car dealer",
@@ -104,12 +115,16 @@ SELLER_TYPE_LABELS = {
 }
 
 
-def require_seller_type(*allowed_types: str):
+def require_seller_type(*allowed_types: str, require_onboarding: bool = False):
     """Dependency factory: an active seller of one of `allowed_types`.
 
     Seller types are exclusive: retailers list products, car dealers list
     cars, and real estate agents list properties. Listing ownership always
     comes from this profile, never from a request body.
+
+    Reads may pass `require_onboarding=False`; publishing writes must pass
+    `require_onboarding=True` so an approved seller cannot bypass the
+    compulsory contact and store-location step.
     """
 
     def dependency(seller: StoreProfile = Depends(require_active_seller)):
@@ -120,6 +135,10 @@ def require_seller_type(*allowed_types: str):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"This action is only available to {wanted} accounts",
+            )
+        if require_onboarding:
+            seller_onboarding_service.require_complete(
+                seller, action="publish or change listings"
             )
         return seller
 

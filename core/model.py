@@ -184,6 +184,19 @@ class StoreProfile(Base):
     contact_phone = Column(String(50), nullable=True)
     website_url = Column(Text, nullable=True)
 
+    # Compulsory seller onboarding. Contact details and the store location are
+    # collected after signup, before KYC submission and before any publishing
+    # write. The main LEL Store row leaves these null.
+    store_state_id = Column(
+        UUID,
+        ForeignKey("delivery_states.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    store_city = Column(String(100), nullable=True)
+    store_address = Column(Text, nullable=True)
+    onboarding_completed_at = Column(TIMESTAMP, nullable=True)
+
     # Seller identity. The main LEL Store row has no user, no seller_type and
     # is flagged `is_main_store`; independent sellers have all of the below.
     user_id = Column(
@@ -218,6 +231,25 @@ class StoreProfile(Base):
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
+    @property
+    def store_state_name(self):
+        return self.store_state.state_name if self.store_state else None
+
+    @property
+    def onboarding_complete(self) -> bool:
+        return bool(
+            self.onboarding_completed_at
+            and self.contact_email
+            and self.contact_email.strip()
+            and self.contact_phone
+            and self.contact_phone.strip()
+            and self.store_state_id
+            and self.store_city
+            and self.store_city.strip()
+            and self.store_address
+            and self.store_address.strip()
+        )
+
     __table_args__ = (
         CheckConstraint(
             "(is_main_store IS TRUE AND user_id IS NULL) OR "
@@ -233,6 +265,16 @@ class StoreProfile(Base):
             unique=True,
             postgresql_where=text("is_main_store IS TRUE"),
         ),
+        CheckConstraint(
+            "onboarding_completed_at IS NULL OR ("
+            "contact_email IS NOT NULL AND btrim(contact_email) <> '' AND "
+            "contact_phone IS NOT NULL AND btrim(contact_phone) <> '' AND "
+            "store_state_id IS NOT NULL AND "
+            "store_city IS NOT NULL AND btrim(store_city) <> '' AND "
+            "store_address IS NOT NULL AND btrim(store_address) <> ''"
+            ")",
+            name="ck_store_profiles_onboarding_complete",
+        ),
     )
 
     # Relationships
@@ -240,6 +282,7 @@ class StoreProfile(Base):
         "User", back_populates="seller_profile", foreign_keys=[user_id]
     )
     approved_by_user = relationship("User", foreign_keys=[approved_by])
+    store_state = relationship("DeliveryState")
     products = relationship("Product", back_populates="seller")
     payments = relationship("Payment", back_populates="seller")
     kyc_documents = relationship(

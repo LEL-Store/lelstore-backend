@@ -31,6 +31,7 @@ from core.model import (
     User,
 )
 from core.notifications_service import create_notification
+from core.seller_onboarding_service import seller_onboarding_service
 from core.system_settings_service import system_settings_service
 from schemas.seller import (
     SellerKycRequirementCreate,
@@ -187,7 +188,8 @@ class SellerService:
                 missing.append(requirement.name)
 
         can_submit = (
-            seller.account_status in EDITABLE_ACCOUNT_STATUSES
+            seller_onboarding_service.is_complete(seller)
+            and seller.account_status in EDITABLE_ACCOUNT_STATUSES
             and seller.kyc_status in EDITABLE_KYC_STATUSES
             and not _awaiting_review(seller)
             and bool(requirements)
@@ -198,6 +200,10 @@ class SellerService:
             "account_status": seller.account_status,
             "kyc_status": seller.kyc_status,
             "application_submitted_at": seller.application_submitted_at,
+            "onboarding_complete": seller_onboarding_service.is_complete(seller),
+            "missing_onboarding_fields": seller_onboarding_service.missing_fields(
+                seller
+            ),
             "requirements": items,
             "missing_required": missing,
             "can_submit": can_submit,
@@ -317,6 +323,12 @@ class SellerService:
                 detail="This seller account cannot submit KYC",
             )
 
+        seller_onboarding_service.require_complete(
+            seller,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            action="submit KYC",
+        )
+
         requirements = self.list_active_requirements(db, seller.seller_type)
         if not requirements:
             raise HTTPException(
@@ -389,6 +401,12 @@ class SellerService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Only a submitted application can be approved",
             )
+
+        seller_onboarding_service.require_complete(
+            seller,
+            status_code=status.HTTP_409_CONFLICT,
+            action="approve this seller",
+        )
 
         from_account, from_kyc = seller.account_status, seller.kyc_status
         now = datetime.utcnow()
@@ -581,6 +599,7 @@ class SellerService:
             db.query(StoreProfile)
             .options(
                 joinedload(StoreProfile.user).joinedload(User.profile),
+                joinedload(StoreProfile.store_state),
             )
             .outerjoin(User, StoreProfile.user_id == User.id)
             .outerjoin(Profile, Profile.id == User.id)
@@ -619,6 +638,7 @@ class SellerService:
             db.query(StoreProfile)
             .options(
                 joinedload(StoreProfile.user).joinedload(User.profile),
+                joinedload(StoreProfile.store_state),
                 joinedload(StoreProfile.kyc_documents).joinedload(
                     SellerKycDocument.requirement
                 ),

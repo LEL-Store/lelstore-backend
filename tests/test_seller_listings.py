@@ -8,6 +8,7 @@ from core.model import (
     Car,
     CarUnit,
     Category,
+    DeliveryState,
     GeneralAgreement,
     Notification,
     Product,
@@ -35,7 +36,7 @@ def _admin_token(db):
     return create_access_token({"sub": str(user.id), "role": "admin"})
 
 
-def _register(client, seller_type="retailer", business_name="Ada Gadgets"):
+def _register(client, db, seller_type="retailer", business_name="Ada Gadgets"):
     email = f"seller-{uuid4().hex[:8]}@example.com"
     response = client.post(
         "/auth/register/seller",
@@ -51,7 +52,29 @@ def _register(client, seller_type="retailer", business_name="Ada Gadgets"):
     assert response.status_code == 201, response.text
     token = response.json()["access_token"]
     seller_id = client.get("/seller/profile", headers=_auth(token)).json()["id"]
+    _complete_onboarding(client, db, token)
     return token, seller_id
+
+
+def _complete_onboarding(client, db, token):
+    state = db.query(DeliveryState).filter(DeliveryState.state_name == "Lagos").first()
+    if not state:
+        state = DeliveryState(state_name="Lagos", delivery_price=1500, is_active=True)
+        db.add(state)
+        db.commit()
+        db.refresh(state)
+    response = client.put(
+        "/seller/onboarding",
+        headers=_auth(token),
+        json={
+            "contact_email": "store@example.com",
+            "contact_phone": "08012345678",
+            "store_state_id": str(state.id),
+            "store_city": "Ikeja",
+            "store_address": "1 Test Road",
+        },
+    )
+    assert response.status_code == 200, response.text
 
 
 def _activate(db, seller_id):
@@ -106,7 +129,7 @@ def _property_payload(title="Lekki Duplex"):
 
 
 def test_retailer_manages_own_products(client, db):
-    token, seller_id = _register(client, "retailer")
+    token, seller_id = _register(client, db, "retailer")
     _activate(db, seller_id)
     category = _category(db)
 
@@ -146,7 +169,7 @@ def test_retailer_manages_own_products(client, db):
 
 
 def test_retailer_cannot_use_car_or_property_endpoints(client, db):
-    token, seller_id = _register(client, "retailer")
+    token, seller_id = _register(client, db, "retailer")
     _activate(db, seller_id)
 
     assert (
@@ -162,8 +185,8 @@ def test_retailer_cannot_use_car_or_property_endpoints(client, db):
 
 
 def test_other_seller_types_cannot_create_products(client, db):
-    dealer_token, dealer_id = _register(client, "car_dealer")
-    agent_token, agent_id = _register(client, "real_agent")
+    dealer_token, dealer_id = _register(client, db, "car_dealer")
+    agent_token, agent_id = _register(client, db, "real_agent")
     _activate(db, dealer_id)
     _activate(db, agent_id)
     category = _category(db)
@@ -178,7 +201,7 @@ def test_other_seller_types_cannot_create_products(client, db):
 
 
 def test_pending_seller_cannot_publish(client, db):
-    token, _ = _register(client, "retailer")
+    token, _ = _register(client, db, "retailer")
     category = _category(db)
 
     response = client.post(
@@ -190,8 +213,8 @@ def test_pending_seller_cannot_publish(client, db):
 
 
 def test_seller_cannot_access_another_sellers_product(client, db):
-    first_token, first_id = _register(client, "retailer")
-    second_token, second_id = _register(client, "retailer", business_name="Bola Phones")
+    first_token, first_id = _register(client, db, "retailer")
+    second_token, second_id = _register(client, db, "retailer", business_name="Bola Phones")
     _activate(db, first_id)
     _activate(db, second_id)
     category = _category(db)
@@ -223,7 +246,7 @@ def test_seller_cannot_access_another_sellers_product(client, db):
 
 
 def test_car_dealer_manages_own_car_listings(client, db):
-    token, seller_id = _register(client, "car_dealer", business_name="Bola Motors")
+    token, seller_id = _register(client, db, "car_dealer", business_name="Bola Motors")
     _activate(db, seller_id)
 
     created = client.post(
@@ -270,9 +293,9 @@ def test_car_dealer_manages_own_car_listings(client, db):
 
 
 def test_car_dealer_cannot_touch_another_dealers_car(client, db):
-    first_token, first_id = _register(client, "car_dealer")
+    first_token, first_id = _register(client, db, "car_dealer")
     second_token, second_id = _register(
-        client, "car_dealer", business_name="Second Motors"
+        client, db, "car_dealer", business_name="Second Motors"
     )
     _activate(db, first_id)
     _activate(db, second_id)
@@ -301,7 +324,7 @@ def test_car_dealer_cannot_touch_another_dealers_car(client, db):
 
 
 def test_real_agent_manages_own_properties(client, db):
-    token, seller_id = _register(client, "real_agent", business_name="Ada Homes")
+    token, seller_id = _register(client, db, "real_agent", business_name="Ada Homes")
     _activate(db, seller_id)
 
     created = client.post(
@@ -341,9 +364,9 @@ def test_real_agent_manages_own_properties(client, db):
 
 
 def test_real_agent_cannot_touch_another_agents_property(client, db):
-    first_token, first_id = _register(client, "real_agent")
+    first_token, first_id = _register(client, db, "real_agent")
     second_token, second_id = _register(
-        client, "real_agent", business_name="Second Homes"
+        client, db, "real_agent", business_name="Second Homes"
     )
     _activate(db, first_id)
     _activate(db, second_id)
@@ -373,7 +396,7 @@ def test_real_agent_cannot_touch_another_agents_property(client, db):
 
 def test_admin_moderation_hides_and_removes_product(client, db):
     admin = _admin_token(db)
-    token, seller_id = _register(client, "retailer")
+    token, seller_id = _register(client, db, "retailer")
     _activate(db, seller_id)
     category = _category(db)
     product = client.post(
@@ -432,7 +455,7 @@ def test_admin_moderation_hides_and_removes_product(client, db):
 
 def test_admin_can_disable_property_without_deleting_history(client, db):
     admin = _admin_token(db)
-    token, seller_id = _register(client, "real_agent")
+    token, seller_id = _register(client, db, "real_agent")
     _activate(db, seller_id)
     prop = client.post(
         "/seller/properties", headers=_auth(token), json=_property_payload()
@@ -471,7 +494,7 @@ def test_admin_can_disable_property_without_deleting_history(client, db):
 
 
 def test_non_admin_cannot_moderate_listings(client, db):
-    token, seller_id = _register(client, "retailer")
+    token, seller_id = _register(client, db, "retailer")
     _activate(db, seller_id)
     category = _category(db)
     product = client.post(

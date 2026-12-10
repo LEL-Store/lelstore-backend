@@ -46,6 +46,10 @@ _retailer = require_seller_type("retailer")
 _car_dealer = require_seller_type("car_dealer")
 _real_agent = require_seller_type("real_agent")
 
+_retailer_write = require_seller_type("retailer", require_onboarding=True)
+_car_dealer_write = require_seller_type("car_dealer", require_onboarding=True)
+_real_agent_write = require_seller_type("real_agent", require_onboarding=True)
+
 
 # ---------------- Products (retailer) ----------------
 
@@ -96,7 +100,7 @@ def list_my_products(
 @router.post("/products", status_code=status.HTTP_201_CREATED)
 async def create_my_product(
     payload: ProductCreate,
-    seller=Depends(_retailer),
+    seller=Depends(_retailer_write),
     db: Session = Depends(get_db),
 ):
     if not category_service.get_category_by_id(db, payload.category_id):
@@ -149,7 +153,7 @@ async def create_my_product(
 async def update_my_product(
     product_id: str,
     payload: ProductUpdate,
-    seller=Depends(_retailer),
+    seller=Depends(_retailer_write),
     db: Session = Depends(get_db),
 ):
     product = _own_product(db, seller.id, product_id)
@@ -214,7 +218,7 @@ async def update_my_product(
 async def update_my_product_stock(
     product_id: str,
     stock_quantity: int = Query(..., ge=0),
-    seller=Depends(_retailer),
+    seller=Depends(_retailer_write),
     db: Session = Depends(get_db),
 ):
     product = _own_product(db, seller.id, product_id)
@@ -242,7 +246,7 @@ async def update_my_product_stock(
 @router.delete("/products/{product_id}")
 async def delete_my_product(
     product_id: str,
-    seller=Depends(_retailer),
+    seller=Depends(_retailer_write),
     db: Session = Depends(get_db),
 ):
     product = _own_product(db, seller.id, product_id)
@@ -275,7 +279,7 @@ async def delete_my_product(
 def add_my_car_units(
     car_id: UUID,
     units: List[CarUnitCreate],
-    seller=Depends(_car_dealer),
+    seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
     new_units = automotive_service.add_units_to_listing(
@@ -292,7 +296,7 @@ def add_my_car_units(
 def update_my_car_unit(
     unit_id: UUID,
     body: CarUnitUpdate,
-    seller=Depends(_car_dealer),
+    seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
     if body.status is not None and body.status != "available":
@@ -311,7 +315,7 @@ def update_my_car_unit(
 @router.delete("/cars/units/{unit_id}")
 def delete_my_car_unit(
     unit_id: UUID,
-    seller=Depends(_car_dealer),
+    seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
     automotive_service.delete_car_unit(db, unit_id, seller.id)
@@ -336,7 +340,7 @@ def list_my_cars(
 @router.post("/cars", status_code=status.HTTP_201_CREATED)
 def create_my_car(
     body: CarCreate,
-    seller=Depends(_car_dealer),
+    seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
     car = automotive_service.create_car(db, seller.id, body)
@@ -351,7 +355,7 @@ def create_my_car(
 def update_my_car(
     car_id: UUID,
     body: CarUpdate,
-    seller=Depends(_car_dealer),
+    seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
     if body.status is not None and body.status not in ("available", "out_of_stock"):
@@ -370,7 +374,7 @@ def update_my_car(
 @router.delete("/cars/{car_id}")
 def delete_my_car(
     car_id: UUID,
-    seller=Depends(_car_dealer),
+    seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
     agreement = (
@@ -410,7 +414,7 @@ def list_my_properties(
 @router.post("/properties", status_code=status.HTTP_201_CREATED)
 def create_my_property(
     body: PropertyCreate,
-    seller=Depends(_real_agent),
+    seller=Depends(_real_agent_write),
     db: Session = Depends(get_db),
 ):
     prop = property_service.create_property(db, seller.id, body)
@@ -425,7 +429,7 @@ def create_my_property(
 def update_my_property(
     property_id: UUID,
     body: PropertyUpdate,
-    seller=Depends(_real_agent),
+    seller=Depends(_real_agent_write),
     db: Session = Depends(get_db),
 ):
     updates = body.model_dump(exclude_unset=True)
@@ -448,7 +452,7 @@ def update_my_property(
 @router.delete("/properties/{property_id}")
 def delete_my_property(
     property_id: UUID,
-    seller=Depends(_real_agent),
+    seller=Depends(_real_agent_write),
     db: Session = Depends(get_db),
 ):
     prop = (

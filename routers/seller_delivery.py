@@ -16,7 +16,10 @@ from sqlalchemy.orm import Session
 
 from core.logging_config import get_logger
 from core.seller_delivery_service import seller_delivery_service
-from core.store_service import get_current_seller, require_active_seller
+from core.store_service import (
+    get_current_seller,
+    require_onboarded_active_seller,
+)
 from db.session import get_db
 from schemas.seller_delivery import (
     SellerDeliveryBulkRequest,
@@ -41,7 +44,7 @@ def get_delivery_coverage(
 def upsert_delivery_state(
     state_name: str,
     body: SellerDeliveryStateUpsert,
-    seller=Depends(require_active_seller),
+    seller=Depends(require_onboarded_active_seller),
     db: Session = Depends(get_db),
 ):
     """Configure (or re-configure) one state.
@@ -70,7 +73,7 @@ def upsert_delivery_state(
 )
 def bulk_upsert_delivery_states(
     body: SellerDeliveryBulkRequest,
-    seller=Depends(require_active_seller),
+    seller=Depends(require_onboarded_active_seller),
     db: Session = Depends(get_db),
 ):
     """Configure several states in one atomic request.
@@ -90,7 +93,7 @@ def bulk_upsert_delivery_states(
 @router.delete("/delivery/states/{state_name}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_delivery_state(
     state_name: str,
-    seller=Depends(require_active_seller),
+    seller=Depends(require_onboarded_active_seller),
     db: Session = Depends(get_db),
 ):
     """Remove a state from the seller's coverage entirely."""

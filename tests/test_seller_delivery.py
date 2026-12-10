@@ -22,7 +22,7 @@ def _auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _register(client, seller_type="retailer", business_name="Ada Gadgets"):
+def _register(client, db, seller_type="retailer", business_name="Ada Gadgets"):
     email = f"seller-{uuid4().hex[:8]}@example.com"
     response = client.post(
         "/auth/register/seller",
@@ -38,7 +38,29 @@ def _register(client, seller_type="retailer", business_name="Ada Gadgets"):
     assert response.status_code == 201, response.text
     token = response.json()["access_token"]
     seller_id = client.get("/seller/profile", headers=_auth(token)).json()["id"]
+    _complete_onboarding(client, db, token)
     return token, seller_id
+
+
+def _complete_onboarding(client, db, token):
+    state = db.query(DeliveryState).filter(DeliveryState.state_name == "Lagos").first()
+    if not state:
+        state = DeliveryState(state_name="Lagos", delivery_price=1500, is_active=True)
+        db.add(state)
+        db.commit()
+        db.refresh(state)
+    response = client.put(
+        "/seller/onboarding",
+        headers=_auth(token),
+        json={
+            "contact_email": "store@example.com",
+            "contact_phone": "08012345678",
+            "store_state_id": str(state.id),
+            "store_city": "Ikeja",
+            "store_address": "1 Test Road",
+        },
+    )
+    assert response.status_code == 200, response.text
 
 
 def _activate(db, seller_id):
@@ -67,7 +89,7 @@ def _by_state(overview):
 
 
 def test_seller_configures_coverage_and_sees_all_states(client, db):
-    token, seller_id = _register(client)
+    token, seller_id = _register(client, db)
     _activate(db, seller_id)
 
     initial = _overview(client, token)
@@ -140,7 +162,7 @@ def test_seller_configures_coverage_and_sees_all_states(client, db):
 
 
 def test_bulk_upsert_is_atomic(client, db):
-    token, seller_id = _register(client)
+    token, seller_id = _register(client, db)
     _activate(db, seller_id)
 
     created = client.post(
@@ -198,8 +220,8 @@ def test_bulk_upsert_is_atomic(client, db):
 
 
 def test_seller_delivery_is_isolated_per_seller(client, db):
-    first_token, first_id = _register(client)
-    second_token, second_id = _register(client, business_name="Bola Motors")
+    first_token, first_id = _register(client, db)
+    second_token, second_id = _register(client, db, business_name="Bola Motors")
     _activate(db, first_id)
     _activate(db, second_id)
 
@@ -228,7 +250,7 @@ def test_seller_delivery_is_isolated_per_seller(client, db):
 
 
 def test_pending_seller_can_read_but_not_write(client, db):
-    token, _ = _register(client)  # still pending, not activated
+    token, _ = _register(client, db)  # still pending, not activated
 
     assert _overview(client, token)["configured_count"] == 0
 
@@ -271,7 +293,7 @@ def test_customer_cannot_access_seller_delivery(client, db):
 
 
 def test_delete_removes_coverage(client, db):
-    token, seller_id = _register(client)
+    token, seller_id = _register(client, db)
     _activate(db, seller_id)
 
     client.put(
@@ -298,7 +320,7 @@ def test_delete_removes_coverage(client, db):
 
 
 def test_invalid_state_and_price_are_rejected(client, db):
-    token, seller_id = _register(client)
+    token, seller_id = _register(client, db)
     _activate(db, seller_id)
 
     assert (
@@ -320,7 +342,7 @@ def test_invalid_state_and_price_are_rejected(client, db):
 
 
 def test_resolver_only_returns_active_coverage(client, db):
-    token, seller_id = _register(client)
+    token, seller_id = _register(client, db)
     _activate(db, seller_id)
 
     assert seller_delivery_service.resolve_fee(db, seller_id, "Lagos") is None
@@ -367,7 +389,7 @@ def test_main_store_delivery_is_unaffected(client, db):
     assert resolve_delivery_fee(db, address) == Decimal("1500.00")
     assert resolve_delivery_fee(db, no_override) == Decimal("1000.00")
 
-    token, seller_id = _register(client)
+    token, seller_id = _register(client, db)
     _activate(db, seller_id)
     client.put(
         "/seller/delivery/states/Lagos",
