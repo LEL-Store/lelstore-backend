@@ -658,6 +658,10 @@ class OrderFulfillmentGroup(Base):
     status = Column(
         order_item_status_enum, nullable=False, server_default="pending"
     )
+    # Phase 7 seller fulfilment metadata.
+    carrier = Column(String(100), nullable=True)
+    tracking_number = Column(String(255), nullable=True)
+    cancellation_reason = Column(Text, nullable=True)
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
     ), onupdate=func.current_timestamp())
@@ -666,6 +670,12 @@ class OrderFulfillmentGroup(Base):
     order = relationship("Order", back_populates="fulfillment_groups")
     seller = relationship("StoreProfile")
     items = relationship("OrderItem", back_populates="fulfillment_group")
+    events = relationship(
+        "OrderFulfillmentEvent",
+        back_populates="group",
+        cascade="all, delete-orphan",
+        order_by="OrderFulfillmentEvent.created_at.asc()",
+    )
 
     @property
     def seller_name(self):
@@ -674,6 +684,36 @@ class OrderFulfillmentGroup(Base):
     @property
     def is_main_store(self) -> bool:
         return self.delivery_policy in ("main_store", "pickup")
+
+
+class OrderFulfillmentEvent(Base):
+    """Durable status/audit trail for one seller's fulfilment group.
+
+    Phase 7 sellers move their own group through paid → processing → shipped →
+    delivered, or cancel it with a reason. Payment reconciliation and admin
+    order actions also record events so the timeline never depends on a single
+    mutable `updated_at` column.
+    """
+
+    __tablename__ = "order_fulfillment_group_events"
+
+    id = Column(UUID, primary_key=True, index=True,
+                default=func.gen_random_uuid())
+    group_id = Column(
+        UUID,
+        ForeignKey("order_fulfillment_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status = Column(order_item_status_enum, nullable=False)
+    actor_user_id = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_role = Column(String(20), nullable=True)
+    note = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+
+    group = relationship("OrderFulfillmentGroup", back_populates="events")
 
 
 # ---------------- PAYMENTS ----------------

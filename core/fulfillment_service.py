@@ -21,6 +21,7 @@ from core.delivery_service import resolve_delivery_fee
 from core.model import (
     Address,
     Order,
+    OrderFulfillmentEvent,
     OrderFulfillmentGroup,
     OrderItem,
     StoreProfile,
@@ -198,6 +199,14 @@ class FulfillmentService:
             db.flush()
             for item in entry["items"]:
                 item.fulfillment_group_id = group.id
+            db.add(
+                OrderFulfillmentEvent(
+                    group_id=group.id,
+                    status="pending",
+                    actor_role="system",
+                    note="Fulfilment group created at checkout",
+                )
+            )
             new_groups.append(group)
 
         total_delivery = sum(
@@ -303,6 +312,14 @@ class FulfillmentService:
             if new_status == "cancelled" or current_rank <= target_rank:
                 if group.status != new_status:
                     group.status = new_status
+                    db.add(
+                        OrderFulfillmentEvent(
+                            group_id=group.id,
+                            status=new_status,
+                            actor_role="system",
+                            note="Status synchronized with the order/payment",
+                        )
+                    )
                     updated += 1
         db.flush()
         return updated

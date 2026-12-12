@@ -1,0 +1,518 @@
+"""Seller-scoped order management and fulfilment (phase 7).
+
+The unit of work is one `OrderFulfillmentGroup`: a mixed cart creates one group
+per seller, and a seller may only read or change their own group. The whole
+customer order, other sellers' items and the combined order total are never
+returned from these methods.
+"""
+
+import logging
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+from uuid import UUID
+
+from fastapi import HTTPException, status
+from sqlalchemy import String, case, cast, func, or_
+from sqlalchemy.orm import Session, joinedload
+
+from core.fulfillment_service import fulfillment_service
+from core.model import (
+    Address,
+    Order,
+    OrderFulfillmentEvent,
+    OrderFulfillmentGroup,
+    OrderItem,
+    Product,
+    Profile,
+    StoreProfile,
+)
+from core.notification_utils import send_order_notification
+from schemas.seller_order import (
+    SellerOrderBuyerResponse,
+    SellerOrderDeliveryResponse,
+    SellerOrderDetailResponse,
+    SellerOrderEventResponse,
+    SellerOrderItemResponse,
+    SellerOrderListItem,
+    SellerOrderSummaryResponse,
+)
+
+logger = logging.getLogger(__name__)
+
+FULFILMENT_TRANSITIONS: Dict[str, Tuple[str, ...]] = {
+    "paid": ("processing",),
+    "processing": ("shipped",),
+    "shipped": ("delivered",),
+}
+
+CANCELLABLE_STATUSES = ("paid", "processing")
+
+SUMMARY_STATUSES = ("paid", "processing", "shipped", "delivered", "cancelled")
+
+NEXT_ACTIONS = {
+    "paid": "Accept order",
+    "processing": "Mark shipped",
+    "shipped": "Mark delivered",
+}
+
+
+class SellerOrderService:
+    def _base_query(self, db: Session, seller_id: UUID):
+        return (
+            db.query(OrderFulfillmentGroup)
+            .join(Order, Order.id == OrderFulfillmentGroup.order_id)
+            .filter(OrderFulfillmentGroup.seller_id == seller_id)
+        )
+
+    def _list_options(self):
+        return (
+            joinedload(OrderFulfillmentGroup.order).joinedload(Order.buyer),
+            joinedload(OrderFulfillmentGroup.items),
+        )
+
+    def _detail_options(self):
+        return (
+            joinedload(OrderFulfillmentGroup.order).joinedload(Order.buyer),
+            joinedload(OrderFulfillmentGroup.order)
+            .joinedload(Order.delivery_addr)
+            .joinedload(Address.delivery_state),
+            joinedload(OrderFulfillmentGroup.items)
+            .joinedload(OrderItem.product)
+            .joinedload(Product.images),
+            joinedload(OrderFulfillmentGroup.events),
+        )
+
+    # ---------------- serialization ----------------
+    def _order_number(self, order: Order) -> str:
+        return str(order.id)[:8].upper()
+
+    def _next_action(self, group_status: str) -> Optional[str]:
+        return NEXT_ACTIONS.get(group_status)
+
+    def _can_cancel(self, group_status: str) -> bool:
+        return group_status in CANCELLABLE_STATUSES
+
+    def _allowed_transitions(self, group_status: str) -> List[str]:
+        return list(FULFILMENT_TRANSITIONS.get(group_status, ()))
+
+    def _buyer(self, order: Order) -> SellerOrderBuyerResponse:
+        profile = order.buyer
+        return SellerOrderBuyerResponse(
+            name=profile.name if profile else "Customer",
+            phone=profile.phone if profile else None,
+        )
+
+    def _delivery(self, order: Order) -> Optional[SellerOrderDeliveryResponse]:
+        address = order.delivery_addr
+        if address is None:
+            return None
+        state_name = (
+            address.delivery_state.state_name
+            if address.delivery_state is not None
+            else address.state_province
+        )
+        return SellerOrderDeliveryResponse(
+            street=address.street_address,
+            city=address.city,
+            state=address.state_province,
+            postal_code=address.postal_code,
+            country=address.country,
+            delivery_state=state_name,
+        )
+
+    def _item(self, item: OrderItem) -> SellerOrderItemResponse:
+        product = item.product
+        image_url = None
+        if product is not None and product.images:
+            image_url = product.images[0].image_url
+        unit_price = float(item.price or 0)
+        quantity = int(item.quantity or 0)
+        return SellerOrderItemResponse(
+            id=item.id,
+            product_id=item.product_id,
+            name=product.name if product else "Unavailable item",
+            image_url=image_url,
+            quantity=quantity,
+            unit_price=unit_price,
+            line_total=round(unit_price * quantity, 2),
+            status=item.status,
+        )
+
+    def _events(self, group: OrderFulfillmentGroup) -> List[SellerOrderEventResponse]:
+        events = list(group.events or [])
+        if not events:
+            return [
+                SellerOrderEventResponse(
+                    status=group.status,
+                    note=None,
+                    actor_role="system",
+                    created_at=group.created_at or datetime.utcnow(),
+                )
+            ]
+        return [
+            SellerOrderEventResponse(
+                status=event.status,
+                note=event.note,
+                actor_role=event.actor_role,
+                created_at=event.created_at,
+            )
+            for event in events
+        ]
+
+    def _list_item(self, group: OrderFulfillmentGroup) -> SellerOrderListItem:
+        order = group.order
+        item_count = sum(int(item.quantity or 0) for item in group.items or [])
+        return SellerOrderListItem(
+            id=group.id,
+            order_id=group.order_id,
+            order_number=self._order_number(order),
+            placed_at=order.created_at,
+            buyer_name=order.buyer.name if order.buyer else "Customer",
+            item_count=item_count,
+            subtotal=float(group.subtotal or 0),
+            delivery_fee=float(group.delivery_fee or 0),
+            delivery_state=group.delivery_state,
+            status=group.status,
+            order_status=order.status,
+            next_action=self._next_action(group.status),
+            can_cancel=self._can_cancel(group.status),
+        )
+
+    def _detail(self, group: OrderFulfillmentGroup) -> SellerOrderDetailResponse:
+        item = self._list_item(group)
+        return SellerOrderDetailResponse(
+            **item.model_dump(),
+            updated_at=group.updated_at or group.created_at,
+            delivery_policy=group.delivery_policy,
+            buyer=self._buyer(group.order),
+            delivery=self._delivery(group.order),
+            items=[self._item(item) for item in group.items or []],
+            events=self._events(group),
+            allowed_transitions=self._allowed_transitions(group.status),
+            carrier=group.carrier,
+            tracking_number=group.tracking_number,
+            cancellation_reason=group.cancellation_reason,
+        )
+
+    # ---------------- reads ----------------
+    def list_orders(
+        self,
+        db: Session,
+        seller_id: UUID,
+        *,
+        status_filter: Optional[str] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        limit: int = 20,
+    ) -> Tuple[List[SellerOrderListItem], int]:
+        query = self._base_query(db, seller_id)
+
+        if status_filter:
+            query = query.filter(OrderFulfillmentGroup.status == status_filter)
+        else:
+            # Unpaid carts are not seller work yet. They become visible once
+            # payment reconciliation moves the group to `paid`.
+            query = query.filter(OrderFulfillmentGroup.status != "pending")
+
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            query = query.filter(
+                or_(
+                    cast(Order.id, String).ilike(term),
+                    Order.buyer.has(Profile.name.ilike(term)),
+                    OrderFulfillmentGroup.items.any(
+                        OrderItem.product.has(Product.name.ilike(term))
+                    ),
+                )
+            )
+
+        total = query.count()
+
+        if status_filter:
+            # Actionable queues are oldest first; history is newest first.
+            if status_filter in ("pending", "paid", "processing"):
+                query = query.order_by(Order.created_at.asc())
+            else:
+                query = query.order_by(Order.created_at.desc())
+        else:
+            active = OrderFulfillmentGroup.status.in_(("paid", "processing"))
+            query = query.order_by(
+                case((active, 0), else_=1).asc(),
+                case((active, Order.created_at), else_=None).asc().nulls_last(),
+                Order.created_at.desc(),
+            )
+
+        rows = (
+            query.options(*self._list_options())
+            .offset((page - 1) * limit)
+            .limit(limit)
+            .all()
+        )
+        return [self._list_item(group) for group in rows], total
+
+    def get_order(
+        self, db: Session, seller_id: UUID, group_id: UUID
+    ) -> SellerOrderDetailResponse:
+        group = (
+            self._base_query(db, seller_id)
+            .options(*self._detail_options())
+            .filter(OrderFulfillmentGroup.id == group_id)
+            .first()
+        )
+        if not group:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Order not found",
+            )
+        return self._detail(group)
+
+    def summary(self, db: Session, seller_id: UUID) -> SellerOrderSummaryResponse:
+        rows = (
+            self._base_query(db, seller_id)
+            .filter(OrderFulfillmentGroup.status != "pending")
+            .with_entities(
+                OrderFulfillmentGroup.status,
+                func.count(OrderFulfillmentGroup.id),
+            )
+            .group_by(OrderFulfillmentGroup.status)
+            .all()
+        )
+        counts = {key: 0 for key in SUMMARY_STATUSES}
+        for group_status, count in rows:
+            counts[group_status] = int(count)
+        return SellerOrderSummaryResponse(
+            counts=counts,
+            total=sum(counts.values()),
+            needs_action=counts["paid"] + counts["processing"],
+        )
+
+    # ---------------- writes ----------------
+    def _writable_group(
+        self, db: Session, seller_id: UUID, group_id: UUID
+    ) -> OrderFulfillmentGroup:
+        group = (
+            db.query(OrderFulfillmentGroup)
+            .filter(
+                OrderFulfillmentGroup.id == group_id,
+                OrderFulfillmentGroup.seller_id == seller_id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if not group:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Order not found",
+            )
+        return group
+
+    def _add_event(
+        self,
+        db: Session,
+        group: OrderFulfillmentGroup,
+        event_status: str,
+        *,
+        note: Optional[str],
+        actor_role: str,
+        actor_user_id: Optional[UUID],
+    ) -> None:
+        db.add(
+            OrderFulfillmentEvent(
+                group_id=group.id,
+                status=event_status,
+                actor_user_id=actor_user_id,
+                actor_role=actor_role,
+                note=note,
+            )
+        )
+        db.flush()
+
+    def _recompute_order_status(
+        self, db: Session, order: Order
+    ) -> None:
+        db.flush()
+        groups = (
+            db.query(OrderFulfillmentGroup)
+            .filter(OrderFulfillmentGroup.order_id == order.id)
+            .all()
+        )
+        order.status = fulfillment_service.overall_status_from_groups(groups)
+        db.flush()
+
+    def _release_stock(
+        self, db: Session, items: List[OrderItem]
+    ) -> None:
+        for item in items:
+            product = (
+                db.query(Product)
+                .filter(Product.id == item.product_id)
+                .with_for_update()
+                .first()
+            )
+            if product is None:
+                continue
+            product.stock_quantity = int(product.stock_quantity or 0) + int(
+                item.quantity or 0
+            )
+            if product.status == "out_of_stock" and product.stock_quantity > 0:
+                product.status = "active"
+
+    def _notify_buyer(
+        self,
+        group: OrderFulfillmentGroup,
+        event_status: str,
+        *,
+        reason: Optional[str] = None,
+    ) -> None:
+        try:
+            seller_name = (
+                group.seller.business_name if group.seller else "The seller"
+            )
+            order_number = self._order_number(group.order)
+            messages = {
+                "processing": (
+                    f"{seller_name} is preparing your items for order "
+                    f"#{order_number}."
+                ),
+                "shipped": (
+                    f"{seller_name} has shipped your items for order "
+                    f"#{order_number}."
+                ),
+                "delivered": (
+                    f"Your items from {seller_name} for order #{order_number} "
+                    "have been delivered."
+                ),
+                "cancelled": (
+                    f"{seller_name} cancelled their part of order "
+                    f"#{order_number}."
+                ),
+            }
+            message = messages.get(
+                event_status,
+                f"{seller_name} updated your items for order #{order_number}.",
+            )
+            if event_status == "cancelled" and reason:
+                message += f" Reason: {reason}"
+            if event_status == "shipped" and group.tracking_number:
+                message += f" Tracking: {group.tracking_number}."
+            send_order_notification(
+                user_id=str(group.order.buyer_id),
+                order_id=str(group.order_id),
+                status=event_status,
+                message=message,
+                is_seller=False,
+                order_data={
+                    "fulfillment_group_id": str(group.id),
+                    "seller_id": str(group.seller_id),
+                    "seller_name": seller_name,
+                    "status": event_status,
+                },
+            )
+        except Exception as exc:  # notifications must never fail the action
+            logger.warning(
+                "Failed to notify buyer for fulfilment group %s: %s",
+                group.id,
+                exc,
+            )
+
+    def update_fulfilment(
+        self,
+        db: Session,
+        seller: StoreProfile,
+        group_id: UUID,
+        *,
+        new_status: str,
+        note: Optional[str] = None,
+        carrier: Optional[str] = None,
+        tracking_number: Optional[str] = None,
+    ) -> SellerOrderDetailResponse:
+        group = self._writable_group(db, seller.id, group_id)
+        allowed = self._allowed_transitions(group.status)
+        if new_status not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Invalid fulfilment transition from {group.status} to "
+                    f"{new_status}. Allowed: {allowed or 'none'}"
+                ),
+            )
+
+        if new_status == "shipped":
+            if carrier:
+                group.carrier = carrier
+            if tracking_number:
+                group.tracking_number = tracking_number
+
+        group.status = new_status
+        for item in group.items or []:
+            item.status = new_status
+
+        event_note = note or f"Seller marked the group {new_status}"
+        if new_status == "shipped":
+            tracking_bits = [
+                bit
+                for bit in (carrier, tracking_number)
+                if bit
+            ]
+            if tracking_bits:
+                event_note += f" ({', '.join(tracking_bits)})"
+
+        self._add_event(
+            db,
+            group,
+            new_status,
+            note=event_note,
+            actor_role="seller",
+            actor_user_id=seller.user_id,
+        )
+        self._recompute_order_status(db, group.order)
+        db.commit()
+        db.refresh(group)
+        db.refresh(group.order)
+        self._notify_buyer(group, new_status, reason=note)
+        return self._detail(group)
+
+    def cancel_group(
+        self,
+        db: Session,
+        seller: StoreProfile,
+        group_id: UUID,
+        reason: str,
+    ) -> SellerOrderDetailResponse:
+        group = self._writable_group(db, seller.id, group_id)
+        if not self._can_cancel(group.status):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Order group cannot be cancelled from {group.status}"
+                ),
+            )
+
+        releasable = [
+            item
+            for item in group.items or []
+            if item.status not in ("delivered", "cancelled")
+        ]
+        for item in group.items or []:
+            item.status = "cancelled"
+
+        group.status = "cancelled"
+        group.cancellation_reason = reason
+        self._release_stock(db, releasable)
+        self._add_event(
+            db,
+            group,
+            "cancelled",
+            note=reason,
+            actor_role="seller",
+            actor_user_id=seller.user_id,
+        )
+        self._recompute_order_status(db, group.order)
+        db.commit()
+        db.refresh(group)
+        db.refresh(group.order)
+        self._notify_buyer(group, "cancelled", reason=reason)
+        return self._detail(group)
+
+
+seller_order_service = SellerOrderService()

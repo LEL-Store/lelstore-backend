@@ -30,6 +30,7 @@ from routers import (
     seller as seller_router,
     seller_listings as seller_listings_router,
     seller_delivery as seller_delivery_router,
+    seller_orders as seller_orders_router,
     admin_sellers as admin_sellers_router,
     admin_listings as admin_listings_router,
 )
@@ -162,6 +163,9 @@ app.include_router(
 )
 app.include_router(
     seller_delivery_router.router, prefix="/seller", tags=["Seller Delivery"]
+)
+app.include_router(
+    seller_orders_router.router, prefix="/seller", tags=["Seller Orders"]
 )
 app.include_router(
     admin_listings_router.router, prefix="/admin/listings", tags=["Admin Listings"]

@@ -108,6 +108,26 @@ def require_onboarded_active_seller(
     return seller
 
 
+def require_sellable_seller(
+    seller: StoreProfile = Depends(require_active_seller),
+) -> StoreProfile:
+    """Dependency: active, KYC-approved, onboarded seller.
+
+    Reads stay available to suspended/rejected sellers through
+    `get_current_seller`; this dependency gates actions that change a buyer's
+    order (accept, ship, deliver, cancel).
+    """
+    if seller.kyc_status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your seller verification must be approved first",
+        )
+    seller_onboarding_service.require_complete(
+        seller, action="manage orders"
+    )
+    return seller
+
+
 SELLER_TYPE_LABELS = {
     "retailer": "retailer",
     "car_dealer": "car dealer",
