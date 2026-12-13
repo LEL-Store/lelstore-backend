@@ -17,6 +17,35 @@ logger = logging.getLogger(__name__)
 # Import notification utilities
 from core.notification_utils import send_order_notification
 from core.order_installment_service import order_installment_service
+from core.payment_validation import money, order_items_subtotal
+
+
+def current_unit_price(product) -> Decimal:
+    """The product's sale-aware price right now, in kobo-rounded naira."""
+    from core.discounts import effective_price
+
+    return money(
+        effective_price(
+            product.price,
+            getattr(product, "discount_percent", None),
+            getattr(product, "discount_starts_at", None),
+            getattr(product, "discount_ends_at", None),
+        )
+    )
+
+
+def mark_order_paid(db: Session, order: Order) -> None:
+    """The single place an order becomes "paid".
+
+    Payment completion and the admin status change both call this, so any
+    rule that must run when an order is paid lives here.
+    """
+    order.status = "paid"
+    db.query(OrderItem).filter(
+        OrderItem.order_id == order.id,
+        OrderItem.status.in_(("pending", "processing")),
+    ).update({"status": "paid"}, synchronize_session=False)
+    db.flush()
 
 
 class OrderService:
@@ -41,18 +70,34 @@ class OrderService:
         )
 
     def _items_subtotal(self, order: Order) -> Decimal:
-        return sum(
-            (Decimal(str(item.price)) * item.quantity for item in (order.order_items or [])),
-            Decimal("0.00"),
-        )
+        return order_items_subtotal(order)
 
     def _recompute_order_total(self, order: Order) -> Decimal:
         """items_subtotal + delivery_fee — preserves fee across cart mutations."""
-        items_subtotal = self._items_subtotal(order)
-        delivery_fee = Decimal(str(order.delivery_fee or 0))
-        new_total = items_subtotal + delivery_fee
-        order.total_amount = float(new_total)
+        new_total = self._items_subtotal(order) + money(order.delivery_fee)
+        order.total_amount = new_total
         return new_total
+
+    def reprice_cart(self, db: Session, order: Order) -> List[UUID]:
+        """Bring every cart line to the product's current effective price.
+
+        Called at checkout so the customer pays today's price: a sale that has
+        ended is no longer honoured and a new sale is applied. Returns the ids
+        of the lines whose price changed. Never used on placed orders.
+        """
+        changed: List[UUID] = []
+        for item in order.order_items or []:
+            product = item.product
+            if product is None:
+                continue
+            current = current_unit_price(product)
+            if money(item.price) != current:
+                item.price = current
+                changed.append(item.id)
+        if changed:
+            db.flush()
+            self._recompute_order_total(order)
+        return changed
 
     def calculate_overall_order_status(self, item_statuses):
         """Reduce a list of item statuses to a single overall order status."""
@@ -232,6 +277,9 @@ class OrderService:
             self._with_relationships(db.query(Order))
             .filter(Order.status == status)
             .filter(Order.buyer_id == user_id)
+            # The cart is always a standard order; referral reward orders
+            # waiting for their delivery fee must never collect cart items.
+            .filter(Order.order_type == "standard")
             .order_by(Order.created_at.desc(), Order.id.desc())
             .first()
         )
@@ -242,7 +290,7 @@ class OrderService:
         db: Session,
         buyer_id: UUID,
         item: OrderItemCreate,
-        price: float  # single item
+        price: Decimal  # single item
     ):
         try:
             with self.transaction_context(db):
@@ -258,13 +306,13 @@ class OrderService:
                 )
 
                 # Calculate total
-                total_amount = Decimal(
-                    str(item.quantity)) * Decimal(str(price))
+                price = money(price)
+                total_amount = price * int(item.quantity)
 
                 # Create order
                 new_order = Order(
                     buyer_id=buyer_id,
-                    total_amount=float(total_amount),
+                    total_amount=total_amount,
                 )
                 db.add(new_order)
                 db.flush()  # ensures new_order.id is available
@@ -298,7 +346,7 @@ class OrderService:
             raise
 
     def create_order_item(
-        self, db: Session, order_id: UUID, product_id: UUID, quantity: int, price: float
+        self, db: Session, order_id: UUID, product_id: UUID, quantity: int, price: Decimal
     ):
         try:
             with self.transaction_context(db):
@@ -320,8 +368,13 @@ class OrderService:
                     self._validate_and_reserve_stock(db, product_id, quantity)
                     inventory_service.reserve_stock(db, product_id, quantity, order_id)
 
-                    # Increase quantity
+                    # Increase quantity; the whole line moves to today's price
                     existing_item.quantity = existing_item.quantity + quantity
+                    existing_item.price = money(price)
+                    # Sessions do not autoflush: without this the refresh below
+                    # reloads the old quantity while the extra stock stays
+                    # reserved.
+                    db.flush()
                 else:
                     # Validate and reserve stock for new item
                     self._validate_and_reserve_stock(db, product_id, quantity)
@@ -332,7 +385,7 @@ class OrderService:
                         order_id=order_id,
                         product_id=product_id,
                         quantity=quantity,
-                        price=price,
+                        price=money(price),
                         status="pending"  # Initialize item status
                     )
                     db.add(new_item)
@@ -628,12 +681,20 @@ class OrderService:
                 # when the plan is settled. Once a one-shot payment has already
                 # settled the order it is no longer 'processing', so the guard
                 # naturally does not apply.
+                # "paid" must mean the money is in. Nobody - admin included -
+                # can mark an order paid unless completed payments cover its
+                # total; a missed webhook is fixed with "re-verify payment".
                 if new_status == "paid" and current_status in ("pending", "processing"):
-                    summary = order_installment_service.summarize(db, order)
-                    if summary["is_installment"] and summary["remaining_balance"] > 0:
+                    from core.payment_validation import money, order_completed_total
+                    paid = order_completed_total(db, order.id)
+                    total = money(order.total_amount)
+                    if paid < total:
                         raise HTTPException(
                             status_code=status.HTTP_400_BAD_REQUEST,
-                            detail="Order has an outstanding installment balance"
+                            detail=(
+                                f"Order is not fully paid (₦{paid:,.2f} of ₦{total:,.2f} received). "
+                                "Re-verify the customer's payment instead."
+                            ),
                         )
 
                 # Check if status transition is valid
@@ -681,7 +742,10 @@ class OrderService:
                             db, stock_items, order_id)
 
                 # Update order status
-                order.status = new_status
+                if new_status == "paid":
+                    mark_order_paid(db, order)
+                else:
+                    order.status = new_status
                 db.flush()  # Ensure changes are written to DB
                 db.refresh(order)
 

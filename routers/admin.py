@@ -1182,6 +1182,69 @@ async def mark_order_as_paid(
         raise HTTPException(status_code=500, detail="Failed to mark order as paid")
 
 
+@router.post("/orders/{order_id}/reverify-payment", response_model=AdminResponse)
+async def reverify_order_payment(
+    order_id: UUID,
+    user=Depends(role_required(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Re-check the order's pending payments with Flutterwave.
+
+    The supported fix for a missed webhook: if the provider confirms the
+    money, the normal completion path marks the order paid.
+    """
+    from core.payment_service import payment_service
+    from core.payment_validation import money, order_completed_total
+
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    pending = (
+        db.query(Payment)
+        .filter(Payment.order_id == order_id, Payment.status == "pending")
+        .order_by(Payment.created_at.desc())
+        .all()
+    )
+    results = []
+    for payment in pending:
+        reference = payment.reference or payment.transaction_id
+        try:
+            outcome = payment_service.verify_transaction(db, reference)
+            results.append({
+                "payment_id": str(payment.id),
+                "reference": reference,
+                "completed": bool(outcome.get("completed")),
+                "provider_status": (outcome.get("data") or {}).get("status"),
+            })
+        except Exception as e:
+            db.rollback()
+            log_error(admin_logger, f"Re-verify failed for payment {payment.id}", e)
+            results.append({
+                "payment_id": str(payment.id),
+                "reference": reference,
+                "completed": False,
+                "error": "Verification failed",
+            })
+
+    db.refresh(order)
+    admin_logger.info(f"Admin {user['id']} re-verified payments for order {order_id}")
+    return AdminResponse(
+        success=True,
+        message=(
+            "No pending payments to verify" if not pending
+            else f"Order status is now {order.status}"
+        ),
+        data={
+            "order_id": str(order_id),
+            "order_status": order.status,
+            "amount_paid": float(order_completed_total(db, order_id)),
+            "total_amount": float(money(order.total_amount)),
+            "payments": results,
+        },
+    )
+
+
 @router.patch("/orders/bulk/mark-paid", response_model=AdminResponse)
 async def bulk_mark_orders_as_paid(
     order_ids: List[UUID],

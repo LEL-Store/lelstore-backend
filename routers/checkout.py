@@ -99,6 +99,8 @@ async def process_checkout(
             detail="No pending order found"
         )
     
+    # Today's prices, not the ones from when items were added to the cart.
+    order_service.reprice_cart(db, pending_order)
     items_subtotal = _items_subtotal(pending_order)
     delivery_fee = Decimal("0.00")
     settings = system_settings_service.get_or_create_settings(db)
