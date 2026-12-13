@@ -157,6 +157,8 @@ async def process_checkout(
     confirmation = OrderConfirmation(
         order_id=pending_order.id,
         total_amount=Decimal(str(pending_order.total_amount)),
+        subtotal=items_subtotal,
+        delivery_fee=Decimal(str(pending_order.delivery_fee or 0)),
         status=pending_order.status,
         estimated_delivery=estimated_delivery,
         tracking_number=tracking_number,

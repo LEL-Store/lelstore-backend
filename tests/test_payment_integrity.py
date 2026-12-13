@@ -388,6 +388,8 @@ def test_cart_checkout_and_transfer_flow(client, db, monkeypatch):
     assert checkout.status_code == 200, checkout.text
     total = checkout.json()["data"]["total_amount"]
     assert Decimal(str(total)) == Decimal("20000.00")
+    assert Decimal(str(checkout.json()["data"]["subtotal"])) == Decimal("20000.00")
+    assert Decimal(str(checkout.json()["data"]["delivery_fee"])) == Decimal("0.00")
 
     monkeypatch.setattr(payment_service.flw, "charge_bank_transfer", lambda **kw: {
         "status": "success",
