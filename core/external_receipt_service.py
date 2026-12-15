@@ -58,7 +58,7 @@ def build_external_receipt_dict(
             }
         )
 
-    seller = db.query(StoreProfile).first()
+    seller = db.query(StoreProfile).filter(StoreProfile.is_main_store.is_(True)).first()
     now = datetime.now(timezone.utc)
 
     return {

@@ -1318,7 +1318,7 @@ def _wizard_save(ctx, user: User) -> None:
     if not _r().set(f"wa:adm:saving:{phone}", 1, nx=True, ex=30):
         return
     try:
-        store = db.query(StoreProfile).first()
+        store = db.query(StoreProfile).filter(StoreProfile.is_main_store.is_(True)).first()
         if store is None:
             _say(phone, "⚠️ The store profile isn't configured on the server, so I can't save products.")
             return
