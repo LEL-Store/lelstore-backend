@@ -290,6 +290,23 @@ class SellerOrderService:
     def _writable_group(
         self, db: Session, seller_id: UUID, group_id: UUID
     ) -> OrderFulfillmentGroup:
+        owned = (
+            db.query(OrderFulfillmentGroup.order_id)
+            .filter(
+                OrderFulfillmentGroup.id == group_id,
+                OrderFulfillmentGroup.seller_id == seller_id,
+            )
+            .first()
+        )
+        if not owned:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Order not found",
+            )
+        # Lock the parent order first, then the group: the same order payment
+        # completion and admin changes use, so concurrent updates never
+        # deadlock and the order status is recomputed from committed groups.
+        db.query(Order).filter(Order.id == owned.order_id).with_for_update().first()
         group = (
             db.query(OrderFulfillmentGroup)
             .filter(
@@ -297,6 +314,7 @@ class SellerOrderService:
                 OrderFulfillmentGroup.seller_id == seller_id,
             )
             .with_for_update()
+            .populate_existing()
             .first()
         )
         if not group:
