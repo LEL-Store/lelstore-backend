@@ -19,6 +19,14 @@ from core.redis_client import redis_client
 from core.system_settings_service import system_settings_service
 from core.order_installment_service import order_installment_service
 from core.fulfillment_service import fulfillment_service
+from core.payment_validation import (
+    ORDER_PAYABLE_STATUSES,
+    money,
+    order_completed_total,
+    validate_agreement_payment,
+    validate_order_payment,
+)
+from core.order import mark_order_paid
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +153,51 @@ class PaymentService:
         if category in ["asset_deposit", "asset_installment", "full_pay"] and not agreement_id:
             raise HTTPException(status_code=400, detail="agreement_id is required for asset payments")
 
+    def _validate_payment_target(
+        self,
+        db: Session,
+        user_id: str,
+        category: str,
+        amount_naira: Decimal,
+        order_id: Optional[str],
+        agreement_id: Optional[str],
+        metadata: Optional[Dict],
+    ) -> None:
+        """Ownership, payability and amount checks shared by every initiation path.
+
+        The client-supplied amount is only accepted when it equals what the
+        server says is owed (or, for installment plans, fits their rules).
+        """
+        if category == "order":
+            order = db.query(Order).filter(Order.id == order_id).first()
+            validate_order_payment(
+                db,
+                user_id,
+                order,
+                amount_naira,
+                is_installment=(metadata or {}).get("payment_type") == "installment",
+            )
+        elif agreement_id:
+            agreement = db.query(GeneralAgreement).filter(GeneralAgreement.id == agreement_id).first()
+            validate_agreement_payment(user_id, agreement, category, amount_naira)
+
+            # Admin-configured minimum initial-payment percentage for installment plans.
+            # Checked once - only on the payment that starts the plan (no prior completed
+            # payment on this agreement yet) - never on later top-up installments.
+            if agreement.payment_plan == "installment" and category in ("asset_deposit", "asset_installment"):
+                has_prior_payment = db.query(Payment).filter(
+                    Payment.agreement_id == agreement_id,
+                    Payment.status == "completed"
+                ).first() is not None
+                if not has_prior_payment:
+                    min_percent = Decimal(str(system_settings_service.get_payment_setting_values(db).get("installment_min_percent", 0)))
+                    paid_percent = (amount_naira / agreement.total_price * 100) if agreement.total_price else Decimal(0)
+                    if paid_percent < min_percent:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"An initial payment of at least {min_percent}% of the price is required to start an installment plan."
+                        )
+
     @staticmethod
     def _infer_payment_type(category: str, metadata: Optional[Dict]) -> Optional[str]:
         payment_type = (metadata or {}).get("payment_type")
@@ -179,6 +232,10 @@ class PaymentService:
         Amounts here are **Naira major units** (Flutterwave convention).
         """
         self._validate_payment_category(category, order_id, agreement_id)
+        amount_naira = money(amount_naira)
+        self._validate_payment_target(
+            db, user_id, category, amount_naira, order_id, agreement_id, metadata
+        )
 
         existing_payment = db.query(Payment).filter(
             Payment.buyer_id == user_id,
@@ -199,28 +256,6 @@ class PaymentService:
             agreement = db.query(GeneralAgreement).filter(GeneralAgreement.id == agreement_id).first()
             if agreement:
                 seller_id = agreement.seller_id
-
-        # Admin-configured minimum initial-payment percentage for installment plans.
-        # Checked once - only on the payment that starts the plan (no prior completed
-        # payment on this agreement yet) - never on later top-up installments.
-        if agreement and agreement.payment_plan == "installment" and category in ("asset_deposit", "asset_installment"):
-            has_prior_payment = db.query(Payment).filter(
-                Payment.agreement_id == agreement_id,
-                Payment.status == "completed"
-            ).first() is not None
-            if not has_prior_payment:
-                min_percent = Decimal(str(system_settings_service.get_payment_setting_values(db).get("installment_min_percent", 0)))
-                paid_percent = (amount_naira / agreement.total_price * 100) if agreement.total_price else Decimal(0)
-                if paid_percent < min_percent:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"An initial payment of at least {min_percent}% of the price is required to start an installment plan."
-                    )
-
-        # Product-order installment validation (first payment percentage, balance cap, etc.)
-        if category == "order" and (metadata or {}).get("payment_type") == "installment":
-            order = db.query(Order).filter(Order.id == order_id).first()
-            order_installment_service.validate_installment_payment(db, user_id, order, amount_naira)
 
         reference = f"LEL_{uuid.uuid4().hex[:10].upper()}"
 
@@ -488,6 +523,10 @@ class PaymentService:
         same pending payment instead of minting a new one per call.
         """
         self._validate_payment_category(category, order_id, agreement_id)
+        amount_naira = money(amount_naira)
+        self._validate_payment_target(
+            db, user_id, category, amount_naira, order_id, agreement_id, metadata
+        )
 
         # Reuse existing bank transfer details if still valid for this amount
         existing_payment = db.query(Payment).filter(
@@ -502,14 +541,7 @@ class PaymentService:
         existing_payment = existing_payment.first()
         requested_payment_type = (metadata or {}).get("payment_type")
 
-        # 2a. Product-order installment validation (first payment percentage, balance cap, etc.)
-        if category == "order" and requested_payment_type == "installment":
-            order = db.query(Order).filter(Order.id == order_id).first()
-            order_installment_service.validate_installment_payment(
-                db, user_id, order, amount_naira
-            )
-
-        # 2b. Reuse existing bank transfer details only if the account is still
+        # 2. Reuse existing bank transfer details only if the account is still
         # valid for this amount: Redis TTL key alive AND the stored expires_at
         # still in the future. Otherwise fall through and mint a fresh account
         # (a stale cached timestamp is what used to blank the UI with an
@@ -687,15 +719,26 @@ class PaymentService:
         if not payment:
             return {**flw_res, "completed": False}
 
+        # Serialize completion: the redirect verify and the webhook can arrive
+        # together. Lock the row (after the provider call, so no lock is held
+        # over the network) and re-read it so a second caller sees "completed".
+        payment = (
+            db.query(Payment)
+            .filter(Payment.id == payment.id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+
         # Failsafe: the webhook/redirect payload must agree with the ledger.
-        expected_amount = float(payment.amount or 0)
+        expected_amount = money(payment.amount)
         try:
-            flw_amount = float(data.get("amount") or 0)
-        except (TypeError, ValueError):
-            flw_amount = -1
+            flw_amount = money(data.get("amount"))
+        except Exception:
+            flw_amount = None
         matches = (
             (data.get("tx_ref") in (payment.reference, payment.transaction_id))
-            and abs(flw_amount - expected_amount) < 0.01
+            and flw_amount == expected_amount
             and str(data.get("currency") or "NGN").upper() == "NGN"
         )
         if not matches:
@@ -710,11 +753,12 @@ class PaymentService:
         if status_raw == "successful":
             if payment.status != "completed":
                 self._handle_completion(db, payment)
-            self._maybe_capture_card_mandate(db, payment, data)
+                self._maybe_capture_card_mandate(db, payment, data)
             db.commit()
             return {**flw_res, "completed": True}
         elif status_raw in ["failed", "cancelled", "expired"]:
-            payment.status = "failed"
+            if payment.status != "completed":
+                payment.status = "failed"
             db.commit()
 
         return {**flw_res, "completed": False}
@@ -764,6 +808,62 @@ class PaymentService:
         })
         logger.info(f"Mandate {mandate.id} activated via card authorization for agreement {agreement.id}")
 
+    def _order_payment_needs_review(self, db: Session, payment: Payment, order: Order) -> bool:
+        """Flag money that arrived for an order that cannot take it.
+
+        Two cases: the order is no longer payable (cancelled while the transfer
+        was in flight, or already paid by another payment), or a one-shot
+        payment does not cover the order total (e.g. a pending payment staged
+        before amounts were validated). The payment stays completed; the order
+        is not touched; admins are alerted to refund or reconcile.
+        """
+        reason = None
+        if order.status not in ORDER_PAYABLE_STATUSES:
+            reason = "order_not_payable"
+        elif (payment.payment_type or "") != "installment":
+            db.flush()
+            if order_completed_total(db, order.id) < money(order.total_amount):
+                reason = "underpaid"
+        if reason is None:
+            return False
+
+        payment.transaction_metadata = {
+            **(payment.transaction_metadata or {}),
+            "needs_review": True,
+            "review_reason": reason,
+            "needs_refund": reason == "order_not_payable",
+            "order_status_at_payment": order.status,
+        }
+        logger.warning(
+            f"Payment {payment.id} for order {order.id} needs admin review: {reason} "
+            f"(order status {order.status}, amount {payment.amount})"
+        )
+        try:
+            label = f"Order #{str(order.id)[:8].upper()}"
+            message = (
+                f"₦{money(payment.amount):,.2f} was received for {label}, which is "
+                f"{order.status}. Refund the customer."
+                if reason == "order_not_payable"
+                else f"₦{money(payment.amount):,.2f} was received for {label}, but it does "
+                f"not cover the order total of ₦{money(order.total_amount):,.2f}. Reconcile or refund."
+            )
+            system_settings_service.notify_admins(
+                db=db,
+                event_key="system_alert",
+                title="Payment needs review",
+                message=message,
+                data={
+                    "payment_id": str(payment.id),
+                    "order_id": str(order.id),
+                    "reason": reason,
+                    "amount": float(money(payment.amount)),
+                },
+                priority="high",
+            )
+        except Exception:
+            logger.exception("Non-fatal: failed to alert admins about payment review")
+        return True
+
     def _handle_completion(self, db: Session, payment: Payment):
         """Processes logic after successful payment confirmation"""
         logger.info(f"Completing payment {payment.id} (Category: {payment.payment_category}, Amount: {payment.amount})")
@@ -771,7 +871,16 @@ class PaymentService:
 
         # 1. Handle Order Logic
         if hasattr(payment, 'order_id') and payment.order_id:
-            order = db.query(Order).filter(Order.id == payment.order_id).first()
+            order = (
+                db.query(Order)
+                .filter(Order.id == payment.order_id)
+                .with_for_update()
+                .first()
+            )
+            if order and self._order_payment_needs_review(db, payment, order):
+                # Money is recorded but the order is left as it is; an admin
+                # reviews (and refunds where needed).
+                order = None
             if order:
                 if (payment.payment_type or "") == "installment":
                     # Flush so the derived summary sees this payment as completed,
@@ -792,14 +901,7 @@ class PaymentService:
                     }
 
                     if remaining <= 0:
-                        order.status = "paid"
-                        # Sync all order items to "paid"
-                        db.query(OrderItem).filter(OrderItem.order_id == payment.order_id).update(
-                            {"status": "paid"}, synchronize_session=False
-                        )
-                        fulfillment_service.sync_group_status(
-                            db, payment.order_id, "paid"
-                        )
+                        mark_order_paid(db, order)
                         create_notification(db, {
                             "user_id": str(payment.buyer_id),
                             "type": "payment_successful",
@@ -854,15 +956,7 @@ class PaymentService:
                              "amount": float(payment.amount or 0)},
                         )
                 else:
-                    order.status = "paid"
-
-                    # Sync all order items to "paid"
-                    db.query(OrderItem).filter(OrderItem.order_id == payment.order_id).update(
-                        {"status": "paid"}, synchronize_session=False
-                    )
-                    fulfillment_service.sync_group_status(
-                        db, payment.order_id, "paid"
-                    )
+                    mark_order_paid(db, order)
 
                     create_notification(db, {
                         "user_id": str(payment.buyer_id),

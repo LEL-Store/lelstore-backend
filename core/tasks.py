@@ -1039,3 +1039,18 @@ def send_push_notification(self, user_id: str, title: str, message: str, data: d
     except Exception as exc:
         logger.error(f"Error sending push to user {user_id}: {str(exc)}")
         raise self.retry(exc=exc, countdown=60, max_retries=3)
+
+
+@celery_app.task(name='core.tasks.release_stale_carts')
+def release_stale_carts():
+    """Daily: empty carts idle for STALE_CART_DAYS and give their stock back."""
+    from core.cart_cleanup import release_stale_carts as _release
+    from core.config import settings as app_settings
+
+    db = next(get_db())
+    try:
+        count = _release(db, days=app_settings.STALE_CART_DAYS)
+        logger.info(f"release_stale_carts: released {count} cart(s)")
+        return count
+    finally:
+        db.close()

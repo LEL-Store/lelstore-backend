@@ -105,6 +105,10 @@ class Settings(BaseSettings):
     IMAGE_SEARCH_MAX_MB: int = 5
     IMAGE_SEARCH_CACHE_TTL: int = 86400  # 24h, keyed by image SHA256
 
+    # Carts reserve stock as items are added; a cart idle this many days is
+    # emptied and its stock released by the daily `release_stale_carts` task.
+    STALE_CART_DAYS: int = 7
+
     # Security email — set to False to stop sending a "New Sign-In" email on
     # every login (useful when users authenticate frequently from mobile).
     SEND_LOGIN_EMAIL: bool = True
