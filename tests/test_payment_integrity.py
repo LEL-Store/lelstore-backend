@@ -45,7 +45,7 @@ def make_customer(db, email=None):
 
 
 def make_product(db, price="10000.00", stock=10):
-    store = db.query(StoreProfile).first()
+    store = db.query(StoreProfile).filter(StoreProfile.is_main_store.is_(True)).first()
     if store is None:
         store = StoreProfile(business_name="LEL Store", is_main_store=True)
         db.add(store)

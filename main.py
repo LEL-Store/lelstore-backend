@@ -33,6 +33,7 @@ from routers import (
     seller_orders as seller_orders_router,
     admin_sellers as admin_sellers_router,
     admin_listings as admin_listings_router,
+    admin_commission as admin_commission_router,
 )
 from core.config import settings
 from db.session import engine
@@ -169,6 +170,14 @@ app.include_router(
 )
 app.include_router(
     admin_listings_router.router, prefix="/admin/listings", tags=["Admin Listings"]
+)
+app.include_router(
+    admin_commission_router.router,
+    prefix="/admin/settings/commission",
+    tags=["Admin Commission"],
+)
+app.include_router(
+    admin_commission_router.orders_router, prefix="/admin/orders", tags=["Admin Commission"]
 )
 
 try:

@@ -1625,3 +1625,199 @@ class ReferralEvent(Base):
                            nullable=True)
     details = Column(JSON, nullable=True)
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+
+
+# ---------------- PLATFORM COMMISSION (phase 8) ----------------
+#
+# Commission rules and order commission snapshots are append-only financial
+# records. A database trigger rejects UPDATE and DELETE on them; the only
+# change allowed is a referencing column (listed per table) becoming NULL
+# when the row it points at is deleted (e.g. a buyer's account deletion).
+
+IMMUTABLE_ROW_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION lel_immutable_row() RETURNS trigger AS $$
+DECLARE
+    old_row jsonb;
+    new_row jsonb;
+    col text;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION '% rows are immutable and cannot be deleted', TG_TABLE_NAME
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    old_row := to_jsonb(OLD);
+    new_row := to_jsonb(NEW);
+    IF TG_NARGS > 0 THEN
+        FOREACH col IN ARRAY TG_ARGV LOOP
+            IF new_row->>col IS NOT NULL
+               AND (new_row->col) IS DISTINCT FROM (old_row->col) THEN
+                RAISE EXCEPTION '%.% can only be cleared, not changed', TG_TABLE_NAME, col
+                    USING ERRCODE = 'integrity_constraint_violation';
+            END IF;
+            old_row := old_row - col;
+            new_row := new_row - col;
+        END LOOP;
+    END IF;
+    IF old_row IS DISTINCT FROM new_row THEN
+        RAISE EXCEPTION '% rows are immutable', TG_TABLE_NAME
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+"""
+
+
+def immutable_trigger_sql(table: str, *clearable_columns: str) -> str:
+    args = ", ".join(f"'{c}'" for c in clearable_columns)
+    return (
+        f"CREATE TRIGGER trg_{table}_immutable BEFORE UPDATE OR DELETE ON {table} "
+        f"FOR EACH ROW EXECUTE FUNCTION lel_immutable_row({args});"
+    )
+
+
+class CommissionRule(Base):
+    """One version of the platform commission setting.
+
+    Never edited: a change inserts a new row. The rule in force is the newest
+    row whose ``effective_from`` has passed (ties broken by ``created_at``).
+    """
+
+    __tablename__ = "commission_rules"
+    __table_args__ = (
+        CheckConstraint(
+            "rate_percent >= 0 AND rate_percent <= 100",
+            name="ck_commission_rules_rate_range",
+        ),
+        CheckConstraint(
+            "calculation_method IN ('per_product', 'per_order')",
+            name="ck_commission_rules_method",
+        ),
+        CheckConstraint(
+            "length(btrim(reason)) > 0", name="ck_commission_rules_reason"
+        ),
+        Index("ix_commission_rules_effective", "effective_from", "created_at"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    rate_percent = Column(Numeric(5, 2), nullable=False)
+    calculation_method = Column(String(20), nullable=False)
+    effective_from = Column(TIMESTAMP(timezone=True), nullable=False)
+    reason = Column(Text, nullable=False)
+    created_by_user_id = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    created_by = relationship("User")
+
+
+class OrderCommissionSnapshot(Base):
+    """Commission charged on one independent seller's fulfilment group.
+
+    Taken once, when the order becomes fully paid, with the rule in force at
+    that moment. Amounts never change afterwards; Phase 9 reversals are ledger
+    entries, not edits. ``order_id``/``group_id`` become NULL only if the
+    order itself is deleted, so the financial record survives.
+    """
+
+    __tablename__ = "order_commission_snapshots"
+    __table_args__ = (
+        UniqueConstraint("group_id", name="uq_order_commission_snapshot_group"),
+        CheckConstraint(
+            "calculation_method IN ('per_product', 'per_order')",
+            name="ck_order_commission_snapshots_method",
+        ),
+        CheckConstraint(
+            "base_amount >= 0 AND commission_amount >= 0 AND delivery_fee >= 0 "
+            "AND commission_amount <= base_amount",
+            name="ck_order_commission_snapshots_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    order_id = Column(
+        UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    group_id = Column(
+        UUID,
+        ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    seller_id = Column(
+        UUID, ForeignKey("store_profiles.id"), nullable=False, index=True
+    )
+    rule_id = Column(UUID, ForeignKey("commission_rules.id"), nullable=False)
+    rate_percent = Column(Numeric(5, 2), nullable=False)
+    calculation_method = Column(String(20), nullable=False)
+    base_amount = Column(Numeric(15, 2), nullable=False)
+    commission_amount = Column(Numeric(15, 2), nullable=False)
+    delivery_fee = Column(Numeric(15, 2), nullable=False)
+    # What the seller is owed for this group: items - commission + delivery.
+    seller_net_amount = Column(Numeric(15, 2), nullable=False)
+    currency = Column(String(3), nullable=False, server_default="NGN")
+    created_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    rule = relationship("CommissionRule")
+    seller = relationship("StoreProfile")
+    lines = relationship(
+        "OrderCommissionSnapshotLine",
+        back_populates="snapshot",
+        order_by="OrderCommissionSnapshotLine.created_at.asc()",
+    )
+
+
+class OrderCommissionSnapshotLine(Base):
+    """Per-item commission inside a snapshot, so partial refunds can reverse
+    exactly the commission charged on the refunded lines."""
+
+    __tablename__ = "order_commission_snapshot_lines"
+    __table_args__ = (
+        CheckConstraint(
+            "quantity > 0 AND unit_price >= 0 AND line_base >= 0 "
+            "AND line_commission >= 0 AND line_commission <= line_base",
+            name="ck_order_commission_snapshot_lines_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    snapshot_id = Column(
+        UUID,
+        ForeignKey("order_commission_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    order_item_id = Column(
+        UUID, ForeignKey("order_items.id", ondelete="SET NULL"), nullable=True
+    )
+    product_id = Column(UUID, nullable=True)
+    quantity = Column(Integer, nullable=False)
+    unit_price = Column(Numeric(15, 2), nullable=False)
+    line_base = Column(Numeric(15, 2), nullable=False)
+    line_commission = Column(Numeric(15, 2), nullable=False)
+    created_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    snapshot = relationship("OrderCommissionSnapshot", back_populates="lines")
+
+
+def _install_immutability(table, clearable):
+    from sqlalchemy import DDL, event
+
+    # DDL text is %-formatted by the driver; double the plpgsql % markers.
+    event.listen(
+        table, "after_create", DDL(IMMUTABLE_ROW_FUNCTION_SQL.replace("%", "%%"))
+    )
+    event.listen(
+        table, "after_create", DDL(immutable_trigger_sql(table.name, *clearable))
+    )
+
+
+_install_immutability(CommissionRule.__table__, ("created_by_user_id",))
+_install_immutability(OrderCommissionSnapshot.__table__, ("order_id", "group_id"))
+_install_immutability(OrderCommissionSnapshotLine.__table__, ("order_item_id",))

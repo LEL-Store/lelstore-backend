@@ -49,6 +49,12 @@ def mark_order_paid(db: Session, order: Order) -> None:
     # Multi-vendor: every seller's fulfilment group becomes paid as well.
     fulfillment_service.sync_group_status(db, order.id, "paid")
     db.flush()
+    # Phase 8: record the commission in force now for each independent
+    # seller group. Idempotent, and part of the same transaction as the
+    # status change, so a paid order never exists without its snapshot.
+    from core.commission_service import commission_service
+
+    commission_service.snapshot_paid_order(db, order)
 
 
 class OrderService:
