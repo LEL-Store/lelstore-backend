@@ -1,0 +1,26 @@
+# Isolated Postgres for the automated test suite.
+#
+# Deliberately separate from docker-compose.yml (which points the app at
+# Neon). Tests must never read or write the production database.
+#
+#   docker compose -f docker-compose.test.yml up -d
+#   .venv/bin/pytest
+#   docker compose -f docker-compose.test.yml down -v
+#
+services:
+  test-db:
+    image: postgres:16
+    container_name: lel-mv-test-pg
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: lel_test
+    ports:
+      - "5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lel_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

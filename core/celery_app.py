@@ -127,6 +127,10 @@ celery_app.conf.beat_schedule = {
         "task": "core.tasks.purge_deleted_accounts",
         "schedule": crontab(minute=0, hour=2), # Run at 2 AM UTC — purge PII past 30-day deletion grace
     },
+    "release_stale_carts_daily": {
+        "task": "core.tasks.release_stale_carts",
+        "schedule": crontab(minute=30, hour=2), # 2:30 AM UTC — return stock held by idle carts
+    },
     "send_weekly_admin_report": {
         "task": "core.tasks.send_weekly_admin_report",
         "schedule": crontab(minute=0, hour=8, day_of_week="mon"),

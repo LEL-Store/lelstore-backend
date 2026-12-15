@@ -27,6 +27,10 @@ class CheckoutResponse(BaseModel):
 class OrderConfirmation(BaseModel):
     order_id: UUID
     total_amount: Decimal
+    # Server-computed parts of the total (after re-pricing), so clients
+    # never have to derive them.
+    subtotal: Optional[Decimal] = None
+    delivery_fee: Optional[Decimal] = None
     status: str
     estimated_delivery: Optional[str]
     tracking_number: Optional[str]
