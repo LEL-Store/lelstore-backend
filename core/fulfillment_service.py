@@ -228,10 +228,6 @@ class FulfillmentService:
         where their delivery is priced. Empty groups are removed and their
         delivery fee drops out of the order total immediately.
         """
-        groups = list(order.fulfillment_groups or [])
-        if not groups:
-            return
-
         # Cart mutations may leave a deleted item attached to the in-memory
         # collection; flush first, then reload items and groups from the DB so
         # the recalculation sees what actually persists.
@@ -239,6 +235,12 @@ class FulfillmentService:
         db.expire(order, ["order_items", "fulfillment_groups"])
         groups = list(order.fulfillment_groups or [])
         if not groups:
+            # Not checked out yet: no split to maintain, but the cart total
+            # must still follow its items (plus any fee already set).
+            order.total_amount = self._subtotal(order.order_items) + _money(
+                order.delivery_fee
+            )
+            db.flush()
             return
 
         by_seller = {
