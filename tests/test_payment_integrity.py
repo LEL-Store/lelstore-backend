@@ -18,6 +18,7 @@ from core.model import (
     GeneralAgreement,
     Notification,
     Order,
+    OrderFulfillmentGroup,
     OrderItem,
     Payment,
     Product,
@@ -90,8 +91,14 @@ def make_checked_out_order(db, buyer, product, *, qty=2, fee="1500.00", status="
     )
     db.add(order)
     db.flush()
+    group = OrderFulfillmentGroup(
+        order_id=order.id, seller_id=product.seller_id, subtotal=subtotal,
+        delivery_fee=Decimal(fee), delivery_policy="main_store", status=status,
+    )
+    db.add(group)
+    db.flush()
     db.add(OrderItem(order_id=order.id, product_id=product.id, quantity=qty,
-                     price=product.price, status=status))
+                     price=product.price, status=status, fulfillment_group_id=group.id))
     db.commit()
     db.refresh(order)
     return order
@@ -212,6 +219,28 @@ def test_bank_transfer_rejects_wrong_amount_before_calling_provider(db, monkeypa
         )
     assert err.value.status_code == 400
     assert db.query(Payment).count() == 0
+
+
+def test_order_payment_requires_the_checkout_split(db):
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    for group in list(order.fulfillment_groups):
+        db.delete(group)
+    db.commit()
+    db.refresh(order)
+    with pytest.raises(HTTPException) as err:
+        validate_order_payment(db, str(buyer.id), order, "21500.00", is_installment=False)
+    assert err.value.status_code == 400
+
+
+def test_order_payment_rejects_split_that_no_longer_adds_up(db):
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    order.fulfillment_groups[0].delivery_fee = Decimal("0.00")
+    db.commit()
+    with pytest.raises(HTTPException) as err:
+        validate_order_payment(db, str(buyer.id), order, "21500.00", is_installment=False)
+    assert err.value.status_code == 409
 
 
 # --------------------------------------------- agreement payment validation

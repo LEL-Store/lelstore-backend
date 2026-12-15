@@ -443,3 +443,35 @@ def test_quantity_change_updates_group_subtotal_only(client, db):
     assert Decimal(str(seller_group["delivery_fee"])) == Decimal("500.00")
     # 1000 main + 6000 seller + 1500 main delivery + 500 seller delivery
     assert Decimal(str(data["total_amount"])) == Decimal("9000.00")
+
+
+def test_mixed_cart_pays_server_total_and_blocks_suspended_seller(client, db):
+    import pytest
+    from fastapi import HTTPException
+
+    from core.payment_validation import validate_order_payment
+
+    main, category = _setup(db)
+    token, profile = _customer(db)
+    address = _lagos_address(db, profile)
+    seller = _seller(db, "Ada Gadgets")
+    _cover(db, seller, "500.00")
+    _add_to_cart(client, token, _product(db, main, category, "1000.00"))
+    _add_to_cart(client, token, _product(db, seller, category, "2000.00"))
+
+    response = _checkout(client, token, address)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    order = _refresh_order(db, data["order_id"])
+
+    # The mixed-cart total (items + main fee + seller fee) is what must be paid.
+    validate_order_payment(db, str(profile.id), order, data["total_amount"], is_installment=False)
+    with pytest.raises(HTTPException):
+        validate_order_payment(db, str(profile.id), order, "4500.00", is_installment=False)
+
+    # A seller suspended between checkout and payment blocks the payment.
+    seller.account_status = "suspended"
+    db.commit()
+    with pytest.raises(HTTPException) as err:
+        validate_order_payment(db, str(profile.id), order, data["total_amount"], is_installment=False)
+    assert err.value.status_code == 400
