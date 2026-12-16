@@ -37,7 +37,38 @@ def _fk(name, target, nullable=True, ondelete=None):
     return sa.Column(name, sa.UUID(), sa.ForeignKey(target, ondelete=ondelete), nullable=nullable)
 
 
+LEGACY_PAYOUT_COLUMNS = {"paystack_transfer_id", "platform_fee", "recipient_code"}
+
+
+def _drop_legacy_payouts_table() -> None:
+    """Remove the old Paystack ``seller_payouts`` table if a database has it.
+
+    Migration 1d938efa9253 dropped it, but the old seller-features code
+    recreates every table at app start (``create_all``), so some development
+    databases still have it. It is dropped only when it has the legacy shape
+    and is empty; otherwise the upgrade stops so no payout data is lost.
+    """
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    if not inspector.has_table("seller_payouts"):
+        return
+    columns = {c["name"] for c in inspector.get_columns("seller_payouts")}
+    if not LEGACY_PAYOUT_COLUMNS & columns:
+        raise RuntimeError(
+            "A seller_payouts table already exists and is not the legacy Paystack one; "
+            "inspect it before running this migration."
+        )
+    rows = bind.execute(sa.text("SELECT count(*) FROM seller_payouts")).scalar()
+    if rows:
+        raise RuntimeError(
+            f"The legacy Paystack seller_payouts table has {rows} row(s). Export or move them, "
+            "then drop the table and rerun this migration."
+        )
+    op.drop_table("seller_payouts")
+
+
 def upgrade() -> None:
+    _drop_legacy_payouts_table()
     op.add_column(
         "system_settings",
         sa.Column("settlement_hold_days", sa.Integer(), nullable=False, server_default="7"),
