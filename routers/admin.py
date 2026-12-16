@@ -43,7 +43,6 @@ from schemas.admin import (
     AdminProductActionRequest,
     AdminResponse,
     AdminListResponse,
-    AdminProductListFilters,
     AdminReviewListResponse,
 )
 from core.property_service import property_service
@@ -1298,118 +1297,6 @@ async def bulk_mark_orders_as_paid(
         raise HTTPException(
             status_code=500, detail="Failed to bulk mark orders as paid"
         )
-
-
-@router.get("/products", response_model=AdminListResponse)
-async def get_admin_products(
-    current_admin=Depends(role_required(["admin"])),
-    db: Session = Depends(get_db),
-    page: int = Query(1, ge=1, description="Page number"),
-    limit: int = Query(20, ge=1, le=100, description="Items per page"),
-    filters: AdminProductListFilters = Depends(),
-):
-    """Get all platform products for admin oversight"""
-    try:
-        admin_logger.info(f"Admin fetching products - page: {page}, limit: {limit}")
-
-        # Build base query with relationships
-        query = db.query(Product).options(
-            joinedload(Product.seller),
-            joinedload(Product.category),
-            joinedload(Product.images),
-        )
-
-        # Apply filters
-        if filters.seller_id:
-            query = query.filter(Product.seller_id == filters.seller_id)
-
-        if filters.category_id:
-            query = query.filter(Product.category_id == filters.category_id)
-
-        if filters.status:
-            query = query.filter(Product.status == filters.status)
-
-        if filters.min_price is not None:
-            query = query.filter(Product.price >= filters.min_price)
-
-        if filters.max_price is not None:
-            query = query.filter(Product.price <= filters.max_price)
-
-        if filters.search:
-            search_term = f"%{filters.search}%"
-            query = query.filter(
-                or_(
-                    Product.name.ilike(search_term),
-                    Product.description.ilike(search_term),
-                )
-            )
-
-        if filters.created_after:
-            query = query.filter(Product.created_at >= filters.created_after)
-
-        if filters.created_before:
-            query = query.filter(Product.created_at <= filters.created_before)
-
-        # Get total count
-        total_products = query.count()
-
-        # Apply pagination and ordering
-        products = (
-            query.order_by(desc(Product.created_at))
-            .offset((page - 1) * limit)
-            .limit(limit)
-            .all()
-        )
-
-        # Format response
-        product_list = []
-        from core.discounts import effective_price as _eff2, is_on_sale as _sale2
-        for product in products:
-            _pct2 = getattr(product, "discount_percent", None)
-            product_data = AdminProductListResponse(
-                id=product.id,
-                name=product.name,
-                description=product.description,
-                price=product.price,
-                discount_percent=_pct2,
-                discount_starts_at=getattr(product, "discount_starts_at", None),
-                discount_ends_at=getattr(product, "discount_ends_at", None),
-                effective_price=_eff2(float(product.price), _pct2, getattr(product, "discount_starts_at", None), getattr(product, "discount_ends_at", None)),
-                is_on_sale=_sale2(_pct2, getattr(product, "discount_starts_at", None), getattr(product, "discount_ends_at", None)),
-                stock_quantity=product.stock_quantity,
-                status=product.status,
-                amenities=product.amenities or [],
-                seller_id=product.seller_id,
-                seller_name=(
-                    product.seller.business_name if product.seller else "Unknown"
-                ),
-                category_id=product.category_id,
-                category_name=(
-                    product.category.name if product.category else "Uncategorized"
-                ),
-                images_count=len(product.images) if product.images else 0,
-                created_at=product.created_at,
-                updated_at=product.updated_at,
-            )
-            product_list.append(product_data.dict())
-
-        return AdminListResponse(
-            success=True,
-            message="Products retrieved successfully",
-            data=product_list,
-            pagination={
-                "page": page,
-                "limit": limit,
-                "total_pages": (total_products + limit - 1) // limit,
-                "has_next": page * limit < total_products,
-                "has_prev": page > 1,
-                "total": total_products,
-            },
-        )
-
-    except Exception as e:
-        log_error(admin_logger, f"Failed to fetch products for admin", e)
-        raise HTTPException(status_code=500, detail="Failed to fetch products")
 
 
 @router.patch("/products/{product_id}/status", response_model=AdminResponse)
