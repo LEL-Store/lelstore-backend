@@ -514,9 +514,22 @@ class SellerOrderService:
         for item in group.items or []:
             item.status = "cancelled"
 
+        was_paid = group.status != "pending"
         group.status = "cancelled"
         group.cancellation_reason = reason
         self._release_stock(db, releasable)
+        # Phase 9: a paid group's money goes back to the customer only after
+        # an admin approves the refund request created here.
+        refund_request = None
+        if was_paid:
+            from core.group_refund_service import group_refund_service
+            from core.seller_ledger import settlement_service
+
+            if settlement_service.for_group(db, group.id) is not None:
+                refund_request = group_refund_service.request(
+                    db, group, reason=f"Seller cancelled: {reason}",
+                    role="seller", user_id=seller.user_id,
+                )
         self._add_event(
             db,
             group,
@@ -530,6 +543,22 @@ class SellerOrderService:
         db.refresh(group)
         db.refresh(group.order)
         self._notify_buyer(group, "cancelled", reason=reason)
+        if refund_request is not None:
+            try:
+                from core.system_settings_service import system_settings_service
+
+                system_settings_service.notify_admins(
+                    db, event_key="system_alert", priority="high",
+                    title="Refund awaiting approval",
+                    message=(
+                        f"{seller.business_name} cancelled a paid order. Approve the "
+                        f"₦{refund_request.amount:,.2f} refund to the customer."
+                    ),
+                    data={"refund_id": str(refund_request.id), "order_id": str(group.order_id)},
+                )
+            except Exception:
+                logger.exception("Non-fatal: refund approval notification failed")
+                db.rollback()
         return self._detail(group)
 
 

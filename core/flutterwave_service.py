@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -333,6 +334,99 @@ class FlutterwaveService:
         data = self._post("/refunds", payload, "refund")
         logger.info(f"Flutterwave refund initiated for transaction: {flw_transaction_id}")
         return data
+
+    # ── seller payouts (phase 9) ───────────────────────────────
+    # Transfers move real money, so they need BOTH provider keys and
+    # PAYOUT_TRANSFERS_ENABLED=true. Otherwise they are mocked, even when
+    # charge/refund keys are configured (development and tests).
+    def _transfers_live(self) -> bool:
+        enabled = bool(getattr(settings, "PAYOUT_TRANSFERS_ENABLED", False))
+        if enabled and not self.secret_key:
+            raise RuntimeError("Payouts are enabled but Flutterwave is not configured")
+        return enabled
+
+    def list_banks(self, country: str = "NG") -> List[Dict[str, Any]]:
+        if self._mock("banks"):
+            return [
+                {"code": "044", "name": "Access Bank"},
+                {"code": "058", "name": "Guaranty Trust Bank"},
+                {"code": "057", "name": "Zenith Bank"},
+            ]
+        data = self._get(f"/banks/{country}", "banks")
+        return [{"code": b.get("code"), "name": b.get("name")} for b in data.get("data") or []]
+
+    def resolve_account(self, account_number: str, bank_code: str) -> Dict[str, Any]:
+        """{"account_number", "account_name"}; raises ValueError if it can't be resolved."""
+        if self._mock("account resolve"):
+            return {"account_number": account_number, "account_name": "MOCK ACCOUNT NAME"}
+        try:
+            data = self._post(
+                "/accounts/resolve",
+                {"account_number": account_number, "account_bank": bank_code},
+                "account resolve",
+            )
+        except Exception as exc:
+            raise ValueError("The bank could not confirm this account number") from exc
+        info = data.get("data") or {}
+        if data.get("status") != "success" or not info.get("account_name"):
+            raise ValueError("The bank could not confirm this account number")
+        return {"account_number": info.get("account_number"), "account_name": info["account_name"]}
+
+    def transfer_fee(self, amount: Decimal, currency: str = "NGN") -> Decimal:
+        if not self._transfers_live():
+            return Decimal("0.00")
+        data = self._get(f"/transfers/fee?amount={amount}&currency={currency}&type=account", "transfer fee")
+        rows = data.get("data") or []
+        fee = rows[0].get("fee") if rows else 0
+        return Decimal(str(fee or 0)).quantize(Decimal("0.01"))
+
+    def create_transfer(
+        self, *, bank_code: str, account_number: str, amount: Decimal, reference: str, narration: str
+    ) -> Dict[str, Any]:
+        """Returns {"outcome": "accepted"|"rejected"|"unknown", "id", "status", "message"}.
+
+        "unknown" means the request may or may not have reached Flutterwave
+        (timeout/connection error): the payout must stay in processing and
+        be reconciled, never retried blindly.
+        """
+        if not self._transfers_live():
+            return {"outcome": "accepted", "id": f"MOCK-{reference}", "status": "NEW", "message": "mock"}
+        body = {
+            "account_bank": bank_code,
+            "account_number": account_number,
+            "amount": float(amount),
+            "currency": "NGN",
+            "debit_currency": "NGN",
+            "reference": reference,
+            "narration": narration[:100],
+        }
+        try:
+            response = requests.post(f"{self.base_url}/transfers", json=body, headers=self.headers, timeout=30)
+        except requests.exceptions.RequestException as exc:
+            logger.error(f"Flutterwave transfer {reference} outcome unknown: {exc}")
+            return {"outcome": "unknown", "id": None, "status": None, "message": str(exc)}
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        if response.status_code >= 500:
+            return {"outcome": "unknown", "id": None, "status": None, "message": payload.get("message")}
+        if response.status_code >= 400 or payload.get("status") != "success":
+            return {"outcome": "rejected", "id": None, "status": "FAILED", "message": payload.get("message")}
+        info = payload.get("data") or {}
+        return {"outcome": "accepted", "id": str(info.get("id")), "status": info.get("status"), "message": payload.get("message")}
+
+    def get_transfer(self, transfer_id: str) -> Dict[str, Any]:
+        """{"status": "NEW"|"PENDING"|"SUCCESSFUL"|"FAILED", "reference", "complete_message"}"""
+        if not self._transfers_live() or str(transfer_id).startswith("MOCK-"):
+            return {"status": "SUCCESSFUL", "reference": None, "complete_message": "mock"}
+        data = self._get(f"/transfers/{transfer_id}", "transfer status")
+        info = data.get("data") or {}
+        return {
+            "status": info.get("status"),
+            "reference": info.get("reference"),
+            "complete_message": info.get("complete_message"),
+        }
 
     # ── webhooks ───────────────────────────────────────────────
     def verify_webhook_signature(self, headers: Dict[str, str], raw_body: Optional[bytes] = None) -> bool:

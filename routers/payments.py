@@ -229,6 +229,12 @@ async def flutterwave_webhook(request: Request, db: Session = Depends(get_db)):
 
         payment_logger.info(f"Processing webhook event: {event}")
 
+        # Seller payout transfers (phase 9) carry `reference`, not `tx_ref`.
+        if str(event or "").startswith("transfer."):
+            from core.payout_service import payout_service
+
+            return payout_service.handle_transfer_webhook(db, data)
+
         # Handle different webhook events
         tx_ref = data.get("tx_ref")
         if not tx_ref:

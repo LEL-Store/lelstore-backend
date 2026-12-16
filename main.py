@@ -34,6 +34,8 @@ from routers import (
     admin_sellers as admin_sellers_router,
     admin_listings as admin_listings_router,
     admin_commission as admin_commission_router,
+    seller_finance as seller_finance_router,
+    admin_finance as admin_finance_router,
 )
 from core.config import settings
 from db.session import engine
@@ -179,6 +181,13 @@ app.include_router(
 app.include_router(
     admin_commission_router.orders_router, prefix="/admin/orders", tags=["Admin Commission"]
 )
+app.include_router(
+    seller_finance_router.router, prefix="/seller", tags=["Seller Finance"]
+)
+app.include_router(
+    seller_finance_router.customer_router, prefix="/orders", tags=["Orders"]
+)
+app.include_router(admin_finance_router.router, prefix="/admin", tags=["Admin Finance"])
 
 try:
     from routers import whatsapp as whatsapp_router

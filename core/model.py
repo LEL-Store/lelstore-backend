@@ -125,6 +125,12 @@ class SystemSettings(Base):
     promo_banner_cta_text = Column(String(100), nullable=True)
     promo_banner_cta_link = Column(String(255), nullable=True)
 
+    # Seller settlement and payouts (phase 9)
+    settlement_hold_days = Column(Integer, nullable=False, default=7, server_default="7")
+    min_payout_amount = Column(
+        Numeric(15, 2), nullable=False, default=1000, server_default="1000.00"
+    )
+
     updated_by_user_id = Column(UUID, ForeignKey("users.id"), nullable=True)
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
@@ -1821,3 +1827,229 @@ def _install_immutability(table, clearable):
 _install_immutability(CommissionRule.__table__, ("created_by_user_id",))
 _install_immutability(OrderCommissionSnapshot.__table__, ("order_id", "group_id"))
 _install_immutability(OrderCommissionSnapshotLine.__table__, ("order_item_id",))
+
+
+
+# ---------------- SELLER LEDGER, SETTLEMENT AND PAYOUTS (phase 9) ----------------
+#
+# Balances are never stored: they are sums of immutable ledger entries per
+# bucket. Moving money between buckets (pending -> available, available ->
+# payout_processing, ...) is a pair of entries with the same ``event_key``.
+
+LEDGER_BUCKETS = ("pending", "available", "held", "payout_processing", "paid_out")
+LEDGER_ENTRY_TYPES = (
+    "sale", "commission", "delivery_fee",
+    "refund", "commission_reversal", "delivery_fee_refund",
+    "hold", "release", "adjustment",
+    "payout", "payout_reversal", "payout_paid",
+)
+
+
+class SellerSettlement(Base):
+    """Release state of one independent seller's group of a paid order.
+
+    pending  -> waiting for the customer (or an admin) to confirm receipt
+    holding  -> receipt confirmed; money becomes available at ``available_at``
+    available-> released to the seller's available balance
+    held     -> frozen while a dispute on the order is open
+    reversed -> fully refunded/cancelled; nothing left to release
+    """
+
+    __tablename__ = "seller_settlements"
+    __table_args__ = (
+        UniqueConstraint("group_id", name="uq_seller_settlement_group"),
+        CheckConstraint(
+            "status IN ('pending', 'holding', 'available', 'held', 'reversed')",
+            name="ck_seller_settlements_status",
+        ),
+        CheckConstraint(
+            "confirmed_by IS NULL OR confirmed_by IN ('customer', 'admin')",
+            name="ck_seller_settlements_confirmed_by",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    order_id = Column(UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True
+    )
+    snapshot_id = Column(UUID, ForeignKey("order_commission_snapshots.id"), nullable=False)
+    status = Column(String(20), nullable=False, default="pending", server_default="pending")
+    # Where the settlement's remaining money currently sits in the ledger.
+    bucket = Column(String(20), nullable=False, default="pending", server_default="pending")
+    confirmed_by = Column(String(20), nullable=True)
+    confirmed_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    confirmed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    hold_days = Column(Integer, nullable=True)
+    available_at = Column(TIMESTAMP(timezone=True), nullable=True, index=True)
+    released_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    held_reason = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    seller = relationship("StoreProfile")
+    snapshot = relationship("OrderCommissionSnapshot")
+    group = relationship("OrderFulfillmentGroup")
+
+
+class SellerPayoutAccount(Base):
+    """A seller's bank account for payouts. Never edited after verification;
+    a change adds a new row and marks the old one ``replaced``."""
+
+    __tablename__ = "seller_payout_accounts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('verified', 'needs_review', 'rejected', 'replaced')",
+            name="ck_seller_payout_accounts_status",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    bank_code = Column(String(20), nullable=False)
+    bank_name = Column(String(255), nullable=True)
+    account_number = Column(String(20), nullable=False)
+    account_name = Column(String(255), nullable=False)
+    name_matches = Column(Boolean, nullable=False, default=False)
+    status = Column(String(20), nullable=False)
+    # Payouts to this account are allowed only from this moment (48h after a change).
+    payouts_allowed_from = Column(TIMESTAMP(timezone=True), nullable=False)
+    review_note = Column(Text, nullable=True)
+    reviewed_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+    seller = relationship("StoreProfile")
+
+    @property
+    def account_number_masked(self) -> str:
+        number = self.account_number or ""
+        return ("*" * max(len(number) - 4, 0)) + number[-4:]
+
+
+class SellerPayout(Base):
+    """A seller's withdrawal request and its transfer."""
+
+    __tablename__ = "seller_payouts"
+    __table_args__ = (
+        UniqueConstraint("seller_id", "idempotency_key", name="uq_seller_payout_idempotency"),
+        UniqueConstraint("reference", name="uq_seller_payout_reference"),
+        CheckConstraint(
+            "status IN ('requested', 'processing', 'paid', 'failed', 'rejected')",
+            name="ck_seller_payouts_status",
+        ),
+        CheckConstraint(
+            "amount > 0 AND fee >= 0 AND net_amount > 0 AND net_amount = amount - fee",
+            name="ck_seller_payouts_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    payout_account_id = Column(UUID, ForeignKey("seller_payout_accounts.id"), nullable=False)
+    amount = Column(Numeric(15, 2), nullable=False)
+    fee = Column(Numeric(15, 2), nullable=False)
+    net_amount = Column(Numeric(15, 2), nullable=False)
+    currency = Column(String(3), nullable=False, server_default="NGN")
+    status = Column(String(20), nullable=False, default="requested", server_default="requested")
+    idempotency_key = Column(String(100), nullable=False)
+    reference = Column(String(100), nullable=False)
+    provider_transfer_id = Column(String(100), nullable=True)
+    provider_status = Column(String(50), nullable=True)
+    failure_reason = Column(Text, nullable=True)
+    approved_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    completed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    seller = relationship("StoreProfile")
+    payout_account = relationship("SellerPayoutAccount")
+
+
+class OrderGroupRefund(Base):
+    """A refund of (part of) one seller group, approved by an admin and sent
+    back to the customer through the payment provider."""
+
+    __tablename__ = "order_group_refunds"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('requested', 'completed', 'failed', 'rejected')",
+            name="ck_order_group_refunds_status",
+        ),
+        CheckConstraint("amount > 0", name="ck_order_group_refunds_amount"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    order_id = Column(UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    amount = Column(Numeric(15, 2), nullable=False)
+    items_amount = Column(Numeric(15, 2), nullable=False)
+    delivery_fee_amount = Column(Numeric(15, 2), nullable=False)
+    # [{"order_item_id": ..., "quantity": n}] — the refunded lines.
+    lines = Column(JSON, nullable=False)
+    reason = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="requested", server_default="requested")
+    requested_by_role = Column(String(20), nullable=False)
+    requested_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    decided_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    decided_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    provider_data = Column(JSON, nullable=True)
+    failure_reason = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+    seller = relationship("StoreProfile")
+
+
+class SellerLedgerEntry(Base):
+    """Immutable record of one money movement for a seller."""
+
+    __tablename__ = "seller_ledger_entries"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_seller_ledger_idempotency"),
+        CheckConstraint(
+            "bucket IN ('pending', 'available', 'held', 'payout_processing', 'paid_out')",
+            name="ck_seller_ledger_bucket",
+        ),
+        CheckConstraint(
+            "entry_type IN ('sale', 'commission', 'delivery_fee', 'refund', "
+            "'commission_reversal', 'delivery_fee_refund', 'hold', 'release', "
+            "'adjustment', 'payout', 'payout_reversal', 'payout_paid')",
+            name="ck_seller_ledger_entry_type",
+        ),
+        CheckConstraint("amount <> 0", name="ck_seller_ledger_nonzero"),
+        Index("ix_seller_ledger_seller_created", "seller_id", "created_at"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False)
+    entry_type = Column(String(30), nullable=False)
+    bucket = Column(String(20), nullable=False)
+    amount = Column(Numeric(15, 2), nullable=False)  # signed
+    currency = Column(String(3), nullable=False, server_default="NGN")
+    description = Column(Text, nullable=False)
+    idempotency_key = Column(String(200), nullable=False)
+    # Entries that belong together (e.g. both legs of a release) share this.
+    event_key = Column(String(200), nullable=False, index=True)
+    settlement_id = Column(UUID, ForeignKey("seller_settlements.id"), nullable=True, index=True)
+    order_id = Column(UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True
+    )
+    payout_id = Column(UUID, ForeignKey("seller_payouts.id"), nullable=True, index=True)
+    refund_id = Column(UUID, ForeignKey("order_group_refunds.id"), nullable=True)
+    created_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+_install_immutability(
+    SellerLedgerEntry.__table__, ("order_id", "group_id", "created_by_user_id")
+)

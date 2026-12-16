@@ -1054,3 +1054,22 @@ def release_stale_carts():
         return count
     finally:
         db.close()
+
+
+@celery_app.task(name='core.tasks.release_seller_settlements')
+def release_seller_settlements():
+    """Hourly: make seller earnings available once their hold has ended
+    (or hold them while a dispute on the order is open)."""
+    from core.seller_ledger import settlement_service
+
+    db = next(get_db())
+    try:
+        counts = settlement_service.release_due(db)
+        db.commit()
+        logger.info(f"release_seller_settlements: {counts}")
+        return counts
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()

@@ -55,6 +55,10 @@ def mark_order_paid(db: Session, order: Order) -> None:
     from core.commission_service import commission_service
 
     commission_service.snapshot_paid_order(db, order)
+    # Phase 9: the seller's earnings start as pending in their ledger.
+    from core.seller_ledger import settlement_service
+
+    settlement_service.open_for_order(db, order)
 
 
 class OrderService:

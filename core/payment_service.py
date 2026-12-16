@@ -1306,6 +1306,30 @@ class PaymentService:
             if refund_res.get("status"):
                 payment.status = "refunded"
                 payment.transaction_metadata = {**(payment.transaction_metadata or {}), "refund_reason": reason, "refunded_by": str(admin_id), "refund_data": refund_res.get("data")}
+                # Phase 9: once nothing paid remains on the order, reverse the
+                # sellers' earnings. Partial cases are left for an admin
+                # adjustment rather than guessed.
+                if payment.order_id:
+                    db.flush()
+                    still_paid = db.query(Payment.id).filter(
+                        Payment.order_id == payment.order_id,
+                        Payment.status == "completed",
+                    ).first()
+                    if still_paid is None:
+                        from core.group_refund_service import group_refund_service
+
+                        # The provider has already refunded: a ledger problem
+                        # must never roll back the recorded refund itself.
+                        try:
+                            with db.begin_nested():
+                                group_refund_service.record_full_order_refund(
+                                    db, payment.order_id, admin_id, reason
+                                )
+                        except Exception:
+                            logger.exception(
+                                f"Seller ledger reversal failed for refunded order {payment.order_id}; "
+                                "record an adjustment"
+                            )
                 # Persist refund state before the best-effort notification so a
                 # notification failure can never lose a completed Flutterwave refund.
                 try:
