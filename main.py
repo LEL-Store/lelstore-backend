@@ -197,6 +197,11 @@ app.include_router(seller_disputes_router.seller_router, prefix="/seller", tags=
 app.include_router(seller_disputes_router.admin_router, prefix="/admin", tags=["Admin Disputes"])
 app.include_router(seller_disputes_router.reports_router, prefix="/reports", tags=["Reports"])
 
+from routers import seller_analytics as seller_analytics_router
+
+app.include_router(seller_analytics_router.router, prefix="/seller", tags=["Seller Analytics"])
+app.include_router(seller_analytics_router.admin_router, prefix="/admin", tags=["Admin Sellers"])
+
 try:
     from routers import whatsapp as whatsapp_router
 
