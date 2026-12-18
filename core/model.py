@@ -1267,6 +1267,13 @@ class AuditLog(Base):
 
 class Dispute(Base):
     __tablename__ = "disputes"
+    __table_args__ = (
+        # One open dispute per seller group.
+        Index(
+            "uq_dispute_open_group", "group_id", unique=True,
+            postgresql_where=text("group_id IS NOT NULL AND status NOT IN ('resolved', 'closed')"),
+        ),
+    )
 
     id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
     user_id = Column(UUID, ForeignKey("users.id"), nullable=False, index=True)
@@ -1275,14 +1282,37 @@ class Dispute(Base):
     
     title = Column(String(255), nullable=False)
     reason = Column(Text, nullable=False)
-    status = Column(Enum("open", "under_review", "resolved", "closed", name="dispute_status_enum"), default="open")
+    status = Column(
+        Enum("open", "under_review", "resolved", "closed", "awaiting_seller", name="dispute_status_enum"),
+        default="open",
+    )
     resolution_notes = Column(Text, nullable=True)
+
+    # Phase 10: a dispute against one independent seller's part of an order.
+    # Legacy disputes (whole order / agreement) leave these empty.
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=True, index=True)
+    reason_code = Column(String(30), nullable=True)
+    requested_outcome = Column(String(20), nullable=True)
+    # [{"order_item_id": ..., "quantity": n}] — the items the customer disputes.
+    items = Column(JSON, nullable=True)
+    seller_response_due_at = Column(TIMESTAMP(timezone=True), nullable=True, index=True)
+    seller_reminded_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    seller_responded_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    escalated_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    outcome = Column(String(20), nullable=True)
+    resolution_reason = Column(Text, nullable=True)
+    resolved_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    resolved_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    refund_id = Column(UUID, ForeignKey("order_group_refunds.id", ondelete="SET NULL"), nullable=True)
     
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
     # Relationships
-    user = relationship("User")
+    user = relationship("User", foreign_keys=[user_id])
     order = relationship("Order")
     agreement = relationship("GeneralAgreement")
 
@@ -1885,6 +1915,10 @@ class SellerSettlement(Base):
     available_at = Column(TIMESTAMP(timezone=True), nullable=True, index=True)
     released_at = Column(TIMESTAMP(timezone=True), nullable=True)
     held_reason = Column(Text, nullable=True)
+    # Phase 10: while a dispute on this group is open the settlement is held;
+    # these remember what to go back to (and the hold time left) afterwards.
+    held_from_status = Column(String(20), nullable=True)
+    hold_remaining_seconds = Column(Integer, nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
@@ -2053,3 +2087,101 @@ class SellerLedgerEntry(Base):
 _install_immutability(
     SellerLedgerEntry.__table__, ("order_id", "group_id", "created_by_user_id")
 )
+
+
+# ---------------- PHASE 10: DISPUTE CASE FILES AND CUSTOMER REPORTS ----------------
+
+DISPUTE_REASONS = ("not_received", "damaged", "wrong_item", "missing_items", "not_as_described", "other")
+REPORT_REASONS = ("counterfeit", "prohibited", "misleading", "scam", "offensive", "other")
+
+
+class DisputeMessage(Base):
+    """One entry on a dispute's case file: a message from a party, an
+    admin note (``internal`` = admins only) or a system timeline event."""
+
+    __tablename__ = "dispute_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "author_role IN ('customer', 'seller', 'admin', 'system')", name="ck_dispute_messages_role"
+        ),
+        CheckConstraint("kind IN ('message', 'event')", name="ck_dispute_messages_kind"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    dispute_id = Column(UUID, ForeignKey("disputes.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    author_role = Column(String(20), nullable=False)
+    kind = Column(String(20), nullable=False, default="message", server_default="message")
+    body = Column(Text, nullable=False)
+    internal = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+class CustomerReport(Base):
+    """A customer's report of a product or seller for admin review."""
+
+    __tablename__ = "customer_reports"
+    __table_args__ = (
+        CheckConstraint("target_type IN ('product', 'seller')", name="ck_customer_reports_target"),
+        CheckConstraint(
+            "status IN ('open', 'dismissed', 'action_taken')", name="ck_customer_reports_status"
+        ),
+        CheckConstraint(
+            "(target_type = 'product' AND product_id IS NOT NULL) OR target_type = 'seller'",
+            name="ck_customer_reports_product",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    reporter_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    target_type = Column(String(20), nullable=False)
+    product_id = Column(UUID, ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True)
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    reason_code = Column(String(30), nullable=False)
+    details = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="open", server_default="open")
+    admin_note = Column(Text, nullable=True)
+    resolved_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    resolved_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+# One open report per customer per product / seller (product_id is NULL for
+# seller reports, so it is compared through COALESCE).
+Index(
+    "uq_customer_report_open",
+    CustomerReport.reporter_user_id,
+    CustomerReport.target_type,
+    CustomerReport.seller_id,
+    func.coalesce(CustomerReport.product_id, text("'00000000-0000-0000-0000-000000000000'::uuid")),
+    unique=True,
+    postgresql_where=text("status = 'open'"),
+)
+
+
+class CaseEvidence(Base):
+    """A private file attached to a dispute or a customer report.
+
+    Stored outside any static mount; streamed only after an access check.
+    """
+
+    __tablename__ = "case_evidence"
+    __table_args__ = (
+        CheckConstraint(
+            "(dispute_id IS NOT NULL) <> (report_id IS NOT NULL)", name="ck_case_evidence_one_case"
+        ),
+        CheckConstraint(
+            "uploader_role IN ('customer', 'seller', 'admin')", name="ck_case_evidence_role"
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    dispute_id = Column(UUID, ForeignKey("disputes.id", ondelete="CASCADE"), nullable=True, index=True)
+    report_id = Column(UUID, ForeignKey("customer_reports.id", ondelete="CASCADE"), nullable=True, index=True)
+    uploaded_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    uploader_role = Column(String(20), nullable=False)
+    storage_key = Column(String(255), nullable=False)
+    content_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    original_filename = Column(String(255), nullable=False)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())

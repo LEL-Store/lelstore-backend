@@ -1073,3 +1073,21 @@ def release_seller_settlements():
         raise
     finally:
         db.close()
+
+
+@celery_app.task(name='core.tasks.process_dispute_deadlines')
+def process_dispute_deadlines():
+    """Every 15 minutes: remind sellers a day before their dispute deadline
+    and send unanswered disputes to LEL review when it passes."""
+    from core.seller_dispute_service import seller_dispute_service
+
+    db = next(get_db())
+    try:
+        counts = seller_dispute_service.process_deadlines(db)
+        logger.info(f"process_dispute_deadlines: {counts}")
+        return counts
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()

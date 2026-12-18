@@ -189,6 +189,14 @@ app.include_router(
 )
 app.include_router(admin_finance_router.router, prefix="/admin", tags=["Admin Finance"])
 
+from routers import seller_disputes as seller_disputes_router
+
+app.include_router(seller_disputes_router.customer_orders_router, prefix="/orders", tags=["Disputes"])
+app.include_router(seller_disputes_router.customer_router, prefix="/disputes", tags=["Disputes"])
+app.include_router(seller_disputes_router.seller_router, prefix="/seller", tags=["Seller Disputes"])
+app.include_router(seller_disputes_router.admin_router, prefix="/admin", tags=["Admin Disputes"])
+app.include_router(seller_disputes_router.reports_router, prefix="/reports", tags=["Reports"])
+
 try:
     from routers import whatsapp as whatsapp_router
 

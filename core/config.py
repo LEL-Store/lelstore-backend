@@ -122,6 +122,11 @@ class Settings(BaseSettings):
     KYC_STORAGE_DIR: str = "private/kyc"
     KYC_MAX_FILE_MB: int = 10
 
+    # Dispute and customer-report evidence (phase 10). Private, like KYC.
+    CASE_STORAGE_DIR: str = "private/cases"
+    CASE_MAX_FILE_MB: int = 5
+    CASE_MAX_FILES_PER_PARTY: int = 5
+
     # Logging Configuration
     LOG_LEVEL: str = "INFO"
     JSON_LOGS: bool = False

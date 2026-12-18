@@ -41,7 +41,7 @@ from core.payment_validation import money
 
 DEFAULT_HOLD_DAYS = 7
 DEFAULT_MIN_PAYOUT = Decimal("1000.00")
-OPEN_DISPUTE_STATUSES = ("open", "under_review")
+OPEN_DISPUTE_STATUSES = ("open", "under_review", "awaiting_seller")
 ZERO = Decimal("0.00")
 
 
@@ -250,6 +250,11 @@ class SettlementService:
                 status.HTTP_400_BAD_REQUEST,
                 "This part of the order has no seller earnings to confirm",
             )
+        if settlement.status == "held" and settlement.held_from_status == "pending":
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "A dispute is open for these items; close it before confirming receipt",
+            )
         if settlement.status != "pending":
             raise HTTPException(status.HTTP_409_CONFLICT, "Receipt has already been confirmed")
         if group.status not in ("shipped", "delivered"):
@@ -284,15 +289,89 @@ class SettlementService:
         return settlement
 
     # ---- release job ------------------------------------------------------
-    def _has_open_dispute(self, db: Session, order_id) -> bool:
-        if order_id is None:
+    def _has_open_dispute(self, db: Session, settlement: SellerSettlement) -> bool:
+        """An open dispute on this seller's group, or a legacy whole-order
+        dispute (no group) on the order."""
+        from sqlalchemy import and_, or_
+
+        if settlement.order_id is None and settlement.group_id is None:
             return False
+        scopes = []
+        if settlement.group_id is not None:
+            scopes.append(Dispute.group_id == settlement.group_id)
+        if settlement.order_id is not None:
+            scopes.append(and_(Dispute.group_id.is_(None), Dispute.order_id == settlement.order_id))
         return (
             db.query(Dispute.id)
-            .filter(Dispute.order_id == order_id, Dispute.status.in_(OPEN_DISPUTE_STATUSES))
+            .filter(or_(*scopes), Dispute.status.in_(OPEN_DISPUTE_STATUSES))
             .first()
             is not None
         )
+
+    # ---- phase 10: dispute hold / resume ------------------------------------
+    def hold_for_dispute(self, db: Session, settlement: SellerSettlement, dispute) -> None:
+        """Freeze the seller's money for a disputed group and pause the timer.
+
+        The caller holds the settlement row lock.
+        """
+        now = _now()
+        if settlement.status in ("pending", "holding"):
+            settlement.held_from_status = settlement.status
+            remaining = None
+            if settlement.status == "holding" and settlement.available_at is not None:
+                remaining = max(0, int((settlement.available_at - now).total_seconds()))
+            settlement.hold_remaining_seconds = remaining
+            order_no = str(settlement.order_id)[:8].upper() if settlement.order_id else "-"
+            self._move_settlement(
+                db, settlement, "held", "hold",
+                f"Held: dispute opened on order #{order_no}", f"dispute:{dispute.id}:hold",
+            )
+        elif settlement.status == "held":
+            # Already held by a legacy whole-order dispute at release time.
+            settlement.held_from_status = settlement.held_from_status or "holding"
+            settlement.hold_remaining_seconds = settlement.hold_remaining_seconds or 0
+        else:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "This seller has already been paid for these items; contact support instead",
+            )
+        settlement.status = "held"
+        settlement.available_at = None
+        settlement.held_reason = "A dispute on these items is open"
+        db.flush()
+
+    def resume_after_dispute(self, db: Session, settlement: SellerSettlement, dispute) -> None:
+        """Undo the dispute hold: back to waiting for receipt, or continue the
+        hold with the time that was left (released now if none was).
+
+        Call after the dispute's status is closed/resolved, with the row lock.
+        """
+        if settlement.status != "held":
+            return  # e.g. fully refunded (reversed)
+        if self._has_open_dispute(db, settlement):
+            return
+        now = _now()
+        previous = settlement.held_from_status or "holding"
+        order_no = str(settlement.order_id)[:8].upper() if settlement.order_id else "-"
+        self._move_settlement(
+            db, settlement, "pending", "release",
+            f"Dispute closed on order #{order_no}", f"dispute:{dispute.id}:resume",
+        )
+        settlement.held_reason = None
+        settlement.held_from_status = None
+        if previous == "pending":
+            settlement.status = "pending"
+            settlement.available_at = None
+            settlement.hold_remaining_seconds = None
+            db.flush()
+            return
+        remaining = settlement.hold_remaining_seconds or 0
+        settlement.hold_remaining_seconds = None
+        settlement.status = "holding"
+        settlement.available_at = now + timedelta(seconds=remaining)
+        db.flush()
+        if remaining <= 0:
+            self.release_due(db, now=now, settlement_ids=[settlement.id])
 
     def _move_settlement(self, db, settlement, to_bucket, entry_type, description, event):
         amount = ledger_service.settlement_remaining(db, settlement)
@@ -325,7 +404,7 @@ class SettlementService:
         counts = {"released": 0, "held": 0}
         for settlement in rows:
             order_no = str(settlement.order_id)[:8].upper() if settlement.order_id else "-"
-            if self._has_open_dispute(db, settlement.order_id):
+            if self._has_open_dispute(db, settlement):
                 if settlement.status != "held":
                     self._move_settlement(
                         db, settlement, "held", "hold",
@@ -361,10 +440,56 @@ class SettlementService:
         for refund in refunds:
             delivery = delivery or money(refund.delivery_fee_amount) > 0
             for line in refund.lines or []:
+                if line.get("order_item_id") is None:
+                    continue  # an amount refund (phase 10), not tied to units
                 key = str(line["order_item_id"])
                 qty[key] = qty.get(key, 0) + int(line["quantity"])
                 commission[key] = commission.get(key, ZERO) + money(line.get("commission", 0))
         return qty, commission, delivery
+
+    def refunded_totals(self, db: Session, group_id) -> Tuple[Decimal, Decimal]:
+        """(items amount refunded, commission reversed) over completed refunds."""
+        items = ZERO
+        commission = ZERO
+        refunds = (
+            db.query(OrderGroupRefund)
+            .filter(OrderGroupRefund.group_id == group_id, OrderGroupRefund.status == "completed")
+            .all()
+        )
+        for refund in refunds:
+            items += money(refund.items_amount)
+            for line in refund.lines or []:
+                commission += money(line.get("commission", 0))
+        return money(items), money(commission)
+
+    def plan_amount_refund(
+        self, db: Session, settlement: SellerSettlement, amount, include_delivery: bool
+    ) -> Dict:
+        """A refund of a set amount of the seller's items (phase 10 partial
+        dispute outcome). Commission is returned in proportion to it."""
+        snapshot = settlement.snapshot
+        amount = money(amount)
+        if amount <= 0:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Refund amount must be greater than zero")
+        refunded_items, reversed_commission = self.refunded_totals(db, settlement.group_id)
+        left_items = money(snapshot.base_amount) - refunded_items
+        left_commission = money(snapshot.commission_amount) - reversed_commission
+        if amount > left_items:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                f"Only ₦{left_items:,.2f} of this seller's items can still be refunded",
+            )
+        commission = money(left_commission * amount / left_items) if left_items > 0 else ZERO
+        _, _, delivery_done = self.refunded_quantities(db, settlement.group_id)
+        delivery_fee = money(snapshot.delivery_fee) if include_delivery and not delivery_done else ZERO
+        return {
+            "lines": [{"order_item_id": None, "quantity": 0, "amount": str(amount), "commission": str(commission)}],
+            "items_amount": amount,
+            "commission_amount": commission,
+            "delivery_fee_amount": delivery_fee,
+            "amount": money(amount + delivery_fee),
+            "fully_refunded": False,
+        }
 
     def plan_refund(
         self,
@@ -408,6 +533,27 @@ class SettlementService:
             planned.append({"order_item_id": key, "quantity": quantity, "amount": str(base), "commission": str(comm)})
             items_total += base
             commission_total += comm
+
+        # An earlier amount refund (phase 10) already returned part of the
+        # items' value: never refund or reverse more than what is left.
+        refunded_items, reversed_commission = self.refunded_totals(db, settlement.group_id)
+        left_items = money(snapshot.base_amount) - refunded_items
+        left_commission = money(snapshot.commission_amount) - reversed_commission
+        if planned and items_total > left_items:
+            excess = items_total - left_items
+            last = planned[-1]
+            if money(last["amount"]) < excess:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST,
+                    f"Only ₦{left_items:,.2f} of this seller's items can still be refunded",
+                )
+            last["amount"] = str(money(money(last["amount"]) - excess))
+            items_total = left_items
+        if planned and commission_total > left_commission:
+            excess = commission_total - left_commission
+            last = planned[-1]
+            last["commission"] = str(max(ZERO, money(money(last["commission"]) - excess)))
+            commission_total = left_commission
 
         delivery_fee = ZERO
         if include_delivery and not delivery_done:

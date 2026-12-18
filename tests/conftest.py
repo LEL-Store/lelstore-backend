@@ -23,6 +23,9 @@ TEST_DATABASE_URL = os.environ.get(
 KYC_TEST_DIR = tempfile.mkdtemp(prefix="lel-kyc-test-")
 atexit.register(shutil.rmtree, KYC_TEST_DIR, True)
 os.environ["KYC_STORAGE_DIR"] = KYC_TEST_DIR
+CASE_TEST_DIR = tempfile.mkdtemp(prefix="lel-case-test-")
+atexit.register(shutil.rmtree, CASE_TEST_DIR, True)
+os.environ["CASE_STORAGE_DIR"] = CASE_TEST_DIR
 
 # --- Override settings BEFORE core.config / main are imported ---------------
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL

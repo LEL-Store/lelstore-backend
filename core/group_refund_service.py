@@ -73,6 +73,7 @@ class GroupRefundService:
         user_id,
         lines: Optional[List[Tuple[str, int]]] = None,
         include_delivery: bool = True,
+        amount: Optional[Decimal] = None,
     ) -> OrderGroupRefund:
         reason = (reason or "").strip()
         if not reason:
@@ -87,7 +88,10 @@ class GroupRefundService:
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "A refund for this seller's items is already waiting for approval"
             )
-        plan = settlement_service.plan_refund(db, settlement, lines, include_delivery)
+        if amount is not None:
+            plan = settlement_service.plan_amount_refund(db, settlement, amount, include_delivery)
+        else:
+            plan = settlement_service.plan_refund(db, settlement, lines, include_delivery)
         refund = OrderGroupRefund(
             order_id=group.order_id,
             group_id=group.id,
@@ -135,8 +139,13 @@ class GroupRefundService:
         refund.status = "completed"
         db.flush()
         settlement_service.reverse_for_refund(db, settlement, refund, user_id=admin_id)
+        from core.seller_dispute_service import seller_dispute_service
+
+        dispute = seller_dispute_service.on_refund_completed(db, refund, admin_id)
         db.commit()
         self._notify_buyer(db, refund)
+        if dispute is not None:
+            seller_dispute_service.notify_resolved(db, dispute)
         return refund
 
     def reject(self, db: Session, refund_id, admin_id, reason: str) -> OrderGroupRefund:
@@ -156,6 +165,9 @@ class GroupRefundService:
         refund.failure_reason = reason.strip()
         refund.decided_by_user_id = admin_id
         refund.decided_at = datetime.now(timezone.utc)
+        from core.seller_dispute_service import seller_dispute_service
+
+        seller_dispute_service.on_refund_rejected(db, refund)
         db.commit()
         return refund
 

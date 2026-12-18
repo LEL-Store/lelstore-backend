@@ -131,6 +131,10 @@ celery_app.conf.beat_schedule = {
         "task": "core.tasks.release_stale_carts",
         "schedule": crontab(minute=30, hour=2), # 2:30 AM UTC — return stock held by idle carts
     },
+    "process_dispute_deadlines": {
+        "task": "core.tasks.process_dispute_deadlines",
+        "schedule": crontab(minute="*/15"), # seller dispute reminders / escalation
+    },
     "release_seller_settlements_hourly": {
         "task": "core.tasks.release_seller_settlements",
         "schedule": crontab(minute=15), # every hour — seller funds whose hold has ended
