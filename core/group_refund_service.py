@@ -142,6 +142,9 @@ class GroupRefundService:
         from core.seller_dispute_service import seller_dispute_service
 
         dispute = seller_dispute_service.on_refund_completed(db, refund, admin_id)
+        from core.seller_notifications import defer, refund_decided
+
+        defer(db, refund_decided, refund.id)
         db.commit()
         self._notify_buyer(db, refund)
         if dispute is not None:
@@ -168,6 +171,9 @@ class GroupRefundService:
         from core.seller_dispute_service import seller_dispute_service
 
         seller_dispute_service.on_refund_rejected(db, refund)
+        from core.seller_notifications import defer, refund_decided
+
+        defer(db, refund_decided, refund.id)
         db.commit()
         return refund
 
@@ -239,6 +245,9 @@ class GroupRefundService:
             db.add(refund)
             db.flush()
             settlement_service.reverse_for_refund(db, settlement, refund, user_id=admin_id)
+            from core.seller_notifications import defer, refund_decided
+
+            defer(db, refund_decided, refund.id)
             count += 1
         return count
 

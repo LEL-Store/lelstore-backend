@@ -70,6 +70,8 @@ class FulfillmentGroupResponse(BaseModel):
     id: UUID4
     seller_id: UUID4
     seller_name: Optional[str] = None
+    seller_city: Optional[str] = None
+    pickup_contact: Optional[dict] = None
     is_main_store: bool = False
     subtotal: float
     delivery_fee: float

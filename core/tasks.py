@@ -1091,3 +1091,40 @@ def process_dispute_deadlines():
         raise
     finally:
         db.close()
+
+
+def _run_with_session(fn, *args):
+    db = next(get_db())
+    try:
+        result = fn(db, *args)
+        logger.info(f"{fn.__name__}: {result}")
+        return result
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@celery_app.task(name='core.tasks.notify_commission_change')
+def notify_commission_change(rule_id: str):
+    """Phase 12: tell every independent seller about a new commission rule."""
+    from core.seller_notifications import commission_changed
+
+    return _run_with_session(commission_changed, rule_id)
+
+
+@celery_app.task(name='core.tasks.send_money_available_summaries')
+def send_money_available_summaries():
+    """Phase 12, daily: one "money available" summary per seller."""
+    from core.seller_notifications import money_available_summaries
+
+    return _run_with_session(money_available_summaries)
+
+
+@celery_app.task(name='core.tasks.check_seller_stock_levels')
+def check_seller_stock_levels():
+    """Phase 12, hourly: low / out-of-stock alerts for sellers' products."""
+    from core.seller_notifications import check_stock_levels
+
+    return _run_with_session(check_stock_levels)

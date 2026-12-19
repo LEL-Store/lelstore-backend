@@ -713,6 +713,9 @@ class SellerService:
                     "message": message,
                     "priority": "medium",
                     "channels": ["in_app"],
+                    # Phase 12: account / KYC status notices are always on.
+                    "preference_group": "account_updates",
+                    "critical": True,
                 },
             )
         except Exception:

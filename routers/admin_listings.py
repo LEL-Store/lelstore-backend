@@ -82,6 +82,7 @@ def _notify(db: Session, seller_id, asset_type: str, action: str, reason: str):
                 ),
                 "priority": "high" if action == "remove" else "medium",
                 "channels": ["in_app"],
+                "preference_group": "listing_updates",
             },
         )
     except Exception:  # pragma: no cover - notification is best effort

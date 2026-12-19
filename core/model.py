@@ -487,6 +487,9 @@ class Product(Base):
     discount_starts_at = Column(TIMESTAMP, nullable=True, default=None)
     discount_ends_at = Column(TIMESTAMP, nullable=True, default=None)
     stock_quantity = Column(Integer, default=0)
+    # Phase 12: last stock level the seller was alerted about (low / out),
+    # cleared once restocked, so each drop is notified once.
+    stock_alert_level = Column(String(10), nullable=True)
     category_id = Column(UUID, ForeignKey("categories.id"), nullable=False)
     status = Column(Enum("active", "inactive", "out_of_stock",
                     name="product_status"), default="active")
@@ -686,6 +689,30 @@ class OrderFulfillmentGroup(Base):
     @property
     def seller_name(self):
         return self.seller.business_name if self.seller else None
+
+    # Phase 12 contact privacy: customers see the store's name and city; the
+    # store's address and phone only for a paid pickup order. Never the
+    # seller's personal or KYC details.
+    @property
+    def seller_city(self):
+        if self.seller is None or self.seller.is_main_store:
+            return None
+        return self.seller.store_city
+
+    @property
+    def pickup_contact(self):
+        seller = self.seller
+        if (
+            seller is None or seller.is_main_store or self.delivery_policy != "pickup"
+            or self.status in ("pending", "cancelled")
+        ):
+            return None
+        return {
+            "address": seller.store_address,
+            "city": seller.store_city,
+            "state": seller.store_state_name,
+            "phone": seller.contact_phone,
+        }
 
     @property
     def is_main_store(self) -> bool:
@@ -967,6 +994,13 @@ class NotificationPreferences(Base):
     in_app_account_updates = Column(Boolean, default=True)
     in_app_promotional_offers = Column(Boolean, default=True)
     in_app_system_announcements = Column(Boolean, default=True)
+    # Phase 12 seller groups.
+    email_listing_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    push_listing_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    in_app_listing_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    email_dispute_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    push_dispute_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    in_app_dispute_updates = Column(Boolean, nullable=False, default=True, server_default="true")
 
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
@@ -1918,6 +1952,8 @@ class SellerSettlement(Base):
     # Phase 10: while a dispute on this group is open the settlement is held;
     # these remember what to go back to (and the hold time left) afterwards.
     held_from_status = Column(String(20), nullable=True)
+    # Phase 12: when the seller's daily "money available" summary covered it.
+    release_notified_at = Column(TIMESTAMP(timezone=True), nullable=True)
     hold_remaining_seconds = Column(Integer, nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(

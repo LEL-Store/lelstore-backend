@@ -22,10 +22,12 @@ class SellerFulfilmentStatus(str, Enum):
 class SellerOrderBuyerResponse(BaseModel):
     name: str
     phone: Optional[str] = None
+    # Phase 12: full | first_name | masked — how much contact detail is shown.
+    contact_visibility: str = "full"
 
 
 class SellerOrderDeliveryResponse(BaseModel):
-    street: str
+    street: Optional[str] = None
     city: str
     state: str
     postal_code: Optional[str] = None

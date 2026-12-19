@@ -59,6 +59,9 @@ def mark_order_paid(db: Session, order: Order) -> None:
     from core.seller_ledger import settlement_service
 
     settlement_service.open_for_order(db, order)
+    from core.seller_notifications import defer, new_paid_order
+
+    defer(db, new_paid_order, order.id)
 
 
 class OrderService:

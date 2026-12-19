@@ -131,6 +131,14 @@ celery_app.conf.beat_schedule = {
         "task": "core.tasks.release_stale_carts",
         "schedule": crontab(minute=30, hour=2), # 2:30 AM UTC — return stock held by idle carts
     },
+    "send_money_available_summaries_daily": {
+        "task": "core.tasks.send_money_available_summaries",
+        "schedule": crontab(hour=7, minute=30), # 08:30 Lagos — sellers' released money
+    },
+    "check_seller_stock_levels_hourly": {
+        "task": "core.tasks.check_seller_stock_levels",
+        "schedule": crontab(minute=40), # low / out-of-stock alerts
+    },
     "process_dispute_deadlines": {
         "task": "core.tasks.process_dispute_deadlines",
         "schedule": crontab(minute="*/15"), # seller dispute reminders / escalation

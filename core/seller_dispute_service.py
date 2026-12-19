@@ -246,10 +246,12 @@ class SellerDisputeService:
             db, dispute, "New dispute",
             f"A customer opened a dispute ({REASON_LABELS[reason_code].lower()}) on order "
             f"#{str(order.id)[:8].upper()}. Please respond within {SELLER_RESPONSE_DAYS} days.",
+            event="opened",
         )
         self._notify_customer(
             db, dispute, "Dispute opened",
             f"Your dispute #{_ref(dispute)} was sent to the seller. They have {SELLER_RESPONSE_DAYS} days to respond.",
+            event="opened",
         )
         self._notify_admins(db, dispute, "New seller dispute", f"Dispute #{_ref(dispute)} was opened.")
         return dispute
@@ -521,9 +523,10 @@ class SellerDisputeService:
         for dispute in escalated:
             counts["escalated"] += 1
             self._notify_seller(db, dispute, "Dispute sent to LEL",
-                                f"You did not respond to dispute #{_ref(dispute)} in time; LEL will decide it.")
+                                f"You did not respond to dispute #{_ref(dispute)} in time; LEL will decide it.",
+                                event="escalated")
             self._notify_customer(db, dispute, "Dispute under review",
-                                  f"LEL is now reviewing dispute #{_ref(dispute)}.")
+                                  f"LEL is now reviewing dispute #{_ref(dispute)}.", event="escalated")
             self._notify_admins(db, dispute, "Dispute escalated",
                                 f"The seller did not respond to dispute #{_ref(dispute)}.")
 
@@ -544,7 +547,7 @@ class SellerDisputeService:
         for dispute in due_soon:
             counts["reminded"] += 1
             self._notify_seller(db, dispute, "Dispute deadline tomorrow",
-                                f"Please respond to dispute #{_ref(dispute)} within 24 hours.")
+                                f"Please respond to dispute #{_ref(dispute)} within 24 hours.", event="deadline")
         return counts
 
     # ------------------------------------------------------------- stats
@@ -577,6 +580,9 @@ class SellerDisputeService:
 
     # ------------------------------------------------------------- notify
     def _send(self, db: Session, user_id, title: str, message: str, dispute: Dispute, event: str) -> None:
+        # Phase 12: dispute notices use the Disputes preference group; deadlines
+        # and outcomes (opened, reminders, escalation, resolution) are always on.
+        critical = event in ("opened", "deadline", "escalated", "resolved")
         from core.notifications_service import create_notification
 
         if user_id is None:
@@ -589,6 +595,8 @@ class SellerDisputeService:
                 "message": message,
                 "priority": "high",
                 "channels": ["in_app", "email"],
+                "preference_group": "dispute_updates",
+                "critical": critical,
                 "data": {
                     "dispute_id": str(dispute.id),
                     "dispute_event": event,

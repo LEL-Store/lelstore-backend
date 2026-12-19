@@ -128,6 +128,10 @@ class PayoutService:
             payouts_allowed_from=now + ACCOUNT_CHANGE_PAUSE if previous else now,
         )
         db.add(account)
+        db.flush()
+        from core.seller_notifications import defer, payout_account_changed
+
+        defer(db, payout_account_changed, account.id)
         db.commit()
         db.refresh(account)
         if not match:
@@ -155,6 +159,9 @@ class PayoutService:
         account.review_note = (note or "").strip() or None
         account.reviewed_by_user_id = admin_id
         account.reviewed_at = _now()
+        from core.seller_notifications import defer, payout_account_reviewed
+
+        defer(db, payout_account_reviewed, account.id)
         db.commit()
         db.refresh(account)
         return account
@@ -297,6 +304,10 @@ class PayoutService:
         if result["outcome"] == "accepted":
             payout.provider_transfer_id = result.get("id")
             payout.provider_status = result.get("status")
+            if str(result.get("status") or "").upper() not in ("SUCCESSFUL", "FAILED"):
+                from core.seller_notifications import defer, payout_approved
+
+                defer(db, payout_approved, payout.id)
             db.commit()
             if str(result.get("status") or "").upper() in ("SUCCESSFUL", "FAILED"):
                 return self.apply_provider_status(db, payout.id, result["status"], result.get("message"))
@@ -416,6 +427,8 @@ class PayoutService:
             create_notification(db, {
                 "user_id": str(seller.user_id),
                 "type": "payment_successful" if payout.status == "paid" else "payment_failed",
+                "preference_group": "payment_updates",
+                "critical": True,
                 "title": "Payout update",
                 "message": messages.get(payout.status, "Your payout was updated."),
                 "channels": ["in_app", "email"],

@@ -126,6 +126,11 @@ def create_notification(db: Session, payload: Dict[str, Any]) -> Notification:
     # When a dedicated transactional email is already queued for the same event,
     # callers set skip_email to keep this notification in-app only.
     skip_email = bool(payload.get("skip_email"))
+    # Phase 12: callers may route a notice to a preference group other than
+    # the one implied by its type (e.g. listing_updates, dispute_updates), and
+    # mark it critical so email/push preferences cannot switch it off.
+    preference_group = payload.get("preference_group")
+    critical = bool(payload.get("critical"))
 
     # Coerce unknown/forward-added types so the INSERT can never fail with
     # `invalid input value for enum notification_type` and take down the
@@ -194,10 +199,10 @@ def create_notification(db: Session, payload: Dict[str, Any]) -> Notification:
         'referral_reward_awarded': 'promotional_offers',
         'referral_order_created': 'order_updates',
     }
-    group = type_to_group.get(notification.type, 'order_updates')
+    group = preference_group or type_to_group.get(notification.type, 'order_updates')
     if 'email' in channels and not skip_email:
         prefs = get_or_create_preferences(db, str(notification.user_id))
-        allowed = bool(getattr(prefs, f"email_{group}", True)) # Default to True
+        allowed = critical or bool(getattr(prefs, f"email_{group}", True)) # Default to True
 
         if allowed:
             # Get contact info (email and display name)
@@ -233,7 +238,7 @@ def create_notification(db: Session, payload: Dict[str, Any]) -> Notification:
     # preferences. Fire-and-forget via Celery; never breaks notification save.
     try:
         push_prefs = get_or_create_preferences(db, str(notification.user_id))
-        push_allowed = bool(getattr(push_prefs, f"push_{group}", True))
+        push_allowed = critical or bool(getattr(push_prefs, f"push_{group}", True))
         if push_allowed:
             from core.tasks import send_push_notification
             send_push_notification.delay(

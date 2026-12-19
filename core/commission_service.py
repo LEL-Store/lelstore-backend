@@ -220,6 +220,11 @@ class CommissionService:
             created_by_user_id=admin_user_id,
         )
         db.add(rule)
+        db.flush()
+        from core.seller_notifications import defer
+
+        # Phase 12: tell sellers in the background once the rule is saved.
+        defer(db, _queue_commission_notice, rule.id)
         db.commit()
         db.refresh(rule)
         return rule
@@ -320,3 +325,9 @@ class CommissionService:
 
 
 commission_service = CommissionService()
+
+
+def _queue_commission_notice(db, rule_id) -> None:
+    from core.tasks import notify_commission_change
+
+    notify_commission_change.delay(str(rule_id))

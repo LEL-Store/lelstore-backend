@@ -149,6 +149,8 @@ def _prefs_to_out(p):
             "account_updates": bool(p.email_account_updates),
             "promotional_offers": bool(p.email_promotional_offers),
             "system_announcements": bool(p.email_system_announcements),
+            "listing_updates": bool(p.email_listing_updates),
+            "dispute_updates": bool(p.email_dispute_updates),
         },
         "sms_notifications": {
             "order_updates": bool(p.sms_order_updates),
@@ -156,6 +158,8 @@ def _prefs_to_out(p):
             "account_updates": bool(p.sms_account_updates),
             "promotional_offers": False,
             "system_announcements": True,
+            "listing_updates": False,
+            "dispute_updates": False,
         },
         "push_notifications": {
             "order_updates": bool(p.push_order_updates),
@@ -163,6 +167,8 @@ def _prefs_to_out(p):
             "account_updates": bool(p.push_account_updates),
             "promotional_offers": bool(p.push_promotional_offers),
             "system_announcements": True,
+            "listing_updates": bool(p.push_listing_updates),
+            "dispute_updates": bool(p.push_dispute_updates),
         },
         "in_app_notifications": {
             "order_updates": bool(p.in_app_order_updates),
@@ -170,6 +176,8 @@ def _prefs_to_out(p):
             "account_updates": bool(p.in_app_account_updates),
             "promotional_offers": bool(p.in_app_promotional_offers),
             "system_announcements": bool(p.in_app_system_announcements),
+            "listing_updates": bool(p.in_app_listing_updates),
+            "dispute_updates": bool(p.in_app_dispute_updates),
         },
         "created_at": str(p.created_at),
         "updated_at": str(p.updated_at),

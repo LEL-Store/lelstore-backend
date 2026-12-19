@@ -7,7 +7,7 @@ returned from these methods.
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 from uuid import UUID
 
@@ -27,6 +27,8 @@ from core.model import (
     StoreProfile,
 )
 from core.notification_utils import send_order_notification
+CONTACT_VISIBLE_AFTER_FINISH = timedelta(days=30)
+
 from schemas.seller_order import (
     SellerOrderBuyerResponse,
     SellerOrderDeliveryResponse,
@@ -95,15 +97,62 @@ class SellerOrderService:
     def _allowed_transitions(self, group_status: str) -> List[str]:
         return list(FULFILMENT_TRANSITIONS.get(group_status, ()))
 
-    def _buyer(self, order: Order) -> SellerOrderBuyerResponse:
-        profile = order.buyer
-        return SellerOrderBuyerResponse(
-            name=profile.name if profile else "Customer",
-            phone=profile.phone if profile else None,
-        )
+    # ---------------- contact privacy (phase 12) ----------------
+    def _contact_level(self, group: OrderFulfillmentGroup) -> str:
+        """full | first_name | masked (decided 2026-12-19).
 
-    def _delivery(self, order: Order) -> Optional[SellerOrderDeliveryResponse]:
-        address = order.delivery_addr
+        Full name, phone and address only while the seller has to deliver
+        (paid/processing/shipped) and for 30 days after it is delivered or
+        cancelled; first name only when LEL delivers or before payment;
+        masked after the 30 days.
+        """
+        if group.delivery_policy == "main_store":
+            return "first_name"
+        if group.status in ("paid", "processing", "shipped"):
+            return "full"
+        if group.status in ("delivered", "cancelled"):
+            finished = [
+                e.created_at for e in group.events or [] if e.status == group.status and e.created_at
+            ]
+            at = max(finished) if finished else (group.updated_at or group.created_at)
+            if at is not None:
+                at = at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at
+                if datetime.now(timezone.utc) - at <= CONTACT_VISIBLE_AFTER_FINISH:
+                    return "full"
+            return "masked"
+        return "first_name"
+
+    @staticmethod
+    def _first_name(name: Optional[str]) -> str:
+        return (name or "Customer").split()[0]
+
+    def _buyer_name(self, group: OrderFulfillmentGroup) -> str:
+        profile = group.order.buyer
+        name = profile.name if profile else None
+        level = self._contact_level(group)
+        if level == "full":
+            return name or "Customer"
+        if level == "masked":
+            parts = (name or "Customer").split()
+            return f"{parts[0]} {parts[-1][0]}." if len(parts) > 1 else parts[0]
+        return self._first_name(name)
+
+    def _buyer(self, group: OrderFulfillmentGroup) -> SellerOrderBuyerResponse:
+        profile = group.order.buyer
+        level = self._contact_level(group)
+        phone = profile.phone if profile else None
+        if level == "masked" and phone:
+            digits = "".join(ch for ch in phone if ch.isdigit())
+            phone = f"•••• {digits[-4:]}" if digits else None
+        elif level != "full":
+            phone = None
+        return SellerOrderBuyerResponse(name=self._buyer_name(group), phone=phone, contact_visibility=level)
+
+    def _delivery(self, group: OrderFulfillmentGroup) -> Optional[SellerOrderDeliveryResponse]:
+        level = self._contact_level(group)
+        if level == "first_name":
+            return None
+        address = group.order.delivery_addr
         if address is None:
             return None
         state_name = (
@@ -112,7 +161,7 @@ class SellerOrderService:
             else address.state_province
         )
         return SellerOrderDeliveryResponse(
-            street=address.street_address,
+            street=address.street_address if level == "full" else None,
             city=address.city,
             state=address.state_province,
             postal_code=address.postal_code,
@@ -167,7 +216,7 @@ class SellerOrderService:
             order_id=group.order_id,
             order_number=self._order_number(order),
             placed_at=order.created_at,
-            buyer_name=order.buyer.name if order.buyer else "Customer",
+            buyer_name=self._buyer_name(group),
             item_count=item_count,
             subtotal=float(group.subtotal or 0),
             delivery_fee=float(group.delivery_fee or 0),
@@ -184,8 +233,8 @@ class SellerOrderService:
             **item.model_dump(),
             updated_at=group.updated_at or group.created_at,
             delivery_policy=group.delivery_policy,
-            buyer=self._buyer(group.order),
-            delivery=self._delivery(group.order),
+            buyer=self._buyer(group),
+            delivery=self._delivery(group),
             items=[self._item(item) for item in group.items or []],
             events=self._events(group),
             allowed_transitions=self._allowed_transitions(group.status),

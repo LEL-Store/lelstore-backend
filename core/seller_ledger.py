@@ -284,6 +284,9 @@ class SettlementService:
         settlement.hold_days = hold_days
         settlement.available_at = now + timedelta(days=hold_days)
         db.flush()
+        from core.seller_notifications import defer, receipt_confirmed
+
+        defer(db, receipt_confirmed, settlement.id)
         if hold_days == 0:
             self.release_due(db, now=now, settlement_ids=[settlement.id])
         return settlement
