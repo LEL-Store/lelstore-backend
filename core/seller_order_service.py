@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import String, case, cast, func, or_
+from sqlalchemy import String, and_, case, cast, exists, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from core.fulfillment_service import fulfillment_service
@@ -121,6 +121,25 @@ class SellerOrderService:
                     return "full"
             return "masked"
         return "first_name"
+
+    def _full_contact_clause(self):
+        """SQL twin of ``_contact_level(group) == "full"``."""
+        cutoff = (datetime.now(timezone.utc) - CONTACT_VISIBLE_AFTER_FINISH).replace(tzinfo=None)
+        finished_event = OrderFulfillmentEvent.group_id == OrderFulfillmentGroup.id
+        same_status = OrderFulfillmentEvent.status == OrderFulfillmentGroup.status
+        recent = exists().where(finished_event, same_status, OrderFulfillmentEvent.created_at >= cutoff)
+        no_event = ~exists().where(finished_event, same_status)
+        return and_(
+            OrderFulfillmentGroup.delivery_policy != "main_store",
+            or_(
+                OrderFulfillmentGroup.status.in_(("paid", "processing", "shipped")),
+                and_(
+                    OrderFulfillmentGroup.status.in_(("delivered", "cancelled")),
+                    or_(recent, and_(no_event, func.coalesce(
+                        OrderFulfillmentGroup.updated_at, OrderFulfillmentGroup.created_at) >= cutoff)),
+                ),
+            ),
+        )
 
     @staticmethod
     def _first_name(name: Optional[str]) -> str:
@@ -268,7 +287,11 @@ class SellerOrderService:
             query = query.filter(
                 or_(
                     cast(Order.id, String).ilike(term),
-                    Order.buyer.has(Profile.name.ilike(term)),
+                    # Phase 12 privacy: the full name only matches orders whose
+                    # contact the seller can currently see; otherwise only the
+                    # first name (which is all they are shown) matches.
+                    and_(self._full_contact_clause(), Order.buyer.has(Profile.name.ilike(term))),
+                    Order.buyer.has(func.split_part(Profile.name, " ", 1).ilike(term)),
                     OrderFulfillmentGroup.items.any(
                         OrderItem.product.has(Product.name.ilike(term))
                     ),

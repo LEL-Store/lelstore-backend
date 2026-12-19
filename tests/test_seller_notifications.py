@@ -232,3 +232,29 @@ def test_customer_sees_store_name_and_city_only(client, db):
                                     "state": seller.store_state_name, "phone": "08099999999"}
     main_group = _group(db, ctx["order"], ctx["main"])
     assert main_group.seller_city is None and main_group.pickup_contact is None
+
+
+def test_buyer_name_search_only_matches_what_the_seller_can_see(client, db):
+    ctx = _paid_mixed_order(client, db)
+    _buyer_with_phone(db, ctx, name="Ada Okonkwo")
+    token = _seller_token(db, ctx["a"])
+    group = _group(db, ctx["order"], ctx["a"])
+    search = lambda term: client.get("/seller/orders", headers=_auth(token), params={"search": term}).json()["total"]
+
+    assert search("Okonkwo") == 1, "contact visible: full name matches"
+    assert search("Ada") == 1
+
+    group.status = "delivered"
+    event = OrderFulfillmentEvent(group_id=group.id, status="delivered", actor_role="customer",
+                                  created_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=31))
+    db.add(event)
+    group.updated_at = event.created_at
+    db.commit()
+    assert search("Okonkwo") == 0, "a hidden surname cannot be confirmed by searching"
+    assert search("Ada") == 1, "the first name shown still matches"
+
+    group.status = "processing"
+    group.delivery_policy = "main_store"
+    db.commit()
+    assert search("Okonkwo") == 0, "LEL-delivered: first name only"
+    assert search(str(ctx["order"].id)[:8]) == 1, "order number search is unaffected"
