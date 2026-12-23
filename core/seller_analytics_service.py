@@ -10,7 +10,8 @@
 - Days follow Lagos time. Ranges: 7/30/90-day presets or a custom range of
   up to 366 days, grouped by day, week (Monday start) or month, compared with
   the previous period of the same length.
-- Product views/conversion are not tracked, so they are not returned.
+- Product views are counted per product detail page open; conversion is not
+  tracked and no conversion metric is returned.
 - Low stock: 1–9 units; out of stock: 0 (same cut-off as the admin list).
 - Computed on request; no summary tables.
 """
@@ -206,6 +207,81 @@ class SellerAnalyticsService:
             row["commission_returned"] += self._refund_commission(r)
         return {**self._finish(row), "orders": self._counts(db, seller_id, lo, hi, sales, refunds)}
 
+    def _lifetime_totals(self, db: Session, seller_id) -> Dict:
+        """All-time paid sales, refunds and net earnings for the dashboard."""
+        sales = (
+            db.query(OrderCommissionSnapshot)
+            .filter(OrderCommissionSnapshot.seller_id == seller_id)
+            .all()
+        )
+        refunds = (
+            db.query(OrderGroupRefund)
+            .filter(
+                OrderGroupRefund.seller_id == seller_id,
+                OrderGroupRefund.status == "completed",
+            )
+            .all()
+        )
+        row = self._empty()
+        for s in sales:
+            row["gross_sales"] += money(s.base_amount)
+            row["commission"] += money(s.commission_amount)
+            row["delivery_fees"] += money(s.delivery_fee)
+        for r in refunds:
+            row["refunds"] += money(r.items_amount) + money(r.delivery_fee_amount)
+            row["commission_returned"] += self._refund_commission(r)
+        finished = self._finish(row)
+        return {
+            "gross_sales": finished["gross_sales"],
+            "net": finished["net"],
+            "paid_orders": len(sales),
+        }
+
+    def _total_views(self, db: Session, seller_id) -> int:
+        return int(
+            db.query(func.coalesce(func.sum(Product.views_count), 0))
+            .filter(Product.seller_id == seller_id)
+            .scalar()
+            or 0
+        )
+
+    def _listing_performance(
+        self, db: Session, seller_id, lo: datetime, hi: datetime, limit: int = 10
+    ) -> List[Dict]:
+        units_expr = func.coalesce(func.sum(OrderCommissionSnapshotLine.quantity), 0)
+        unit_rows = (
+            db.query(OrderCommissionSnapshotLine.product_id, units_expr)
+            .join(
+                OrderCommissionSnapshot,
+                OrderCommissionSnapshot.id == OrderCommissionSnapshotLine.snapshot_id,
+            )
+            .filter(
+                OrderCommissionSnapshot.seller_id == seller_id,
+                OrderCommissionSnapshot.created_at >= lo,
+                OrderCommissionSnapshot.created_at < hi,
+                OrderCommissionSnapshotLine.product_id.isnot(None),
+            )
+            .group_by(OrderCommissionSnapshotLine.product_id)
+            .all()
+        )
+        units = {pid: int(count or 0) for pid, count in unit_rows}
+        rows = (
+            db.query(Product.id, Product.name, Product.views_count)
+            .filter(Product.seller_id == seller_id)
+            .order_by(Product.views_count.desc(), Product.name.asc())
+            .limit(limit)
+            .all()
+        )
+        return [
+            {
+                "product_id": pid,
+                "name": name or "Deleted product",
+                "views": int(views or 0),
+                "units_sold": units.get(pid, 0),
+            }
+            for pid, name, views in rows
+        ]
+
     # ---------------------------------------------------------------- analytics
     def analytics(self, db: Session, seller_id, *, preset: Optional[str] = None, start: Optional[date] = None,
                   end: Optional[date] = None, granularity: str = "day") -> Dict:
@@ -252,12 +328,14 @@ class SellerAnalyticsService:
             },
             "top_by_revenue": self._top(db, seller_id, lo, hi, "revenue"),
             "top_by_units": self._top(db, seller_id, lo, hi, "units"),
+            "listing_performance": self._listing_performance(db, seller_id, lo, hi),
+            "total_views": self._total_views(db, seller_id),
             "stock": self.stock(db, seller_id),
             "excluded": [
                 "Unpaid orders",
                 "LEL's own items",
                 "Refunds and cancellations are counted on the day they happen",
-                "Product views and conversion are not tracked",
+                "Product views count product detail page opens; conversion is not tracked",
             ],
         }
 
@@ -279,7 +357,13 @@ class SellerAnalyticsService:
             .all()
         )
         ids = [r[0] for r in rows]
-        names = dict(db.query(Product.id, Product.name).filter(Product.id.in_(ids)).all()) if ids else {}
+        product_rows = (
+            db.query(Product.id, Product.name, Product.views_count)
+            .filter(Product.id.in_(ids))
+            .all()
+        ) if ids else []
+        names = {pid: name for pid, name, _ in product_rows}
+        views = {pid: int(count or 0) for pid, _, count in product_rows}
         ratings = {
             pid: (avg, n)
             for pid, avg, n in db.query(Review.product_id, func.avg(Review.rating), func.count(Review.id))
@@ -289,6 +373,7 @@ class SellerAnalyticsService:
             {
                 "product_id": pid,
                 "name": names.get(pid) or "Deleted product",
+                "views": views.get(pid, 0),
                 "units": int(u or 0),
                 "revenue": money(rev or 0),
                 "average_rating": round(float(ratings[pid][0]), 2) if pid in ratings else None,
@@ -322,6 +407,7 @@ class SellerAnalyticsService:
         }
         sales = {k: {"gross_sales": v["gross_sales"], "net": v["net"], "paid_orders": v["orders"]["paid"]}
                  for k, v in sales.items()}
+        sales["lifetime"] = self._lifetime_totals(db, seller_id)
 
         listings = {
             "products": db.query(func.count(Product.id)).filter(
@@ -403,6 +489,7 @@ class SellerAnalyticsService:
                 "oldest_age_hours": round((now - _utc(oldest)).total_seconds() / 3600, 1) if oldest else None,
             },
             "sales": sales,
+            "product_views": self._total_views(db, seller_id),
             "balance": {
                 "pending": balances["pending"],
                 "available": balances["available"],
@@ -469,7 +556,13 @@ class SellerAnalyticsService:
         ):
             events.append({"type": "dispute_opened", "at": _utc(d.created_at), "dispute_id": d.id,
                            "message": f"Dispute #{str(d.id)[:8].upper()} opened"})
-        labels = {"disable": "hidden", "enable": "re-enabled", "remove": "removed"}
+        labels = {
+            "disable": "hidden",
+            "enable": "re-enabled",
+            "remove": "removed",
+            "approve": "approved and published",
+            "reject": "rejected",
+        }
         for a in self._moderation_rows(db, seller_id, ACTIVITY_N):
             asset, _, action = a.action.partition("_listing_")
             events.append({"type": "listing_moderated", "at": _utc(a.timestamp), "listing_id": a.target_id,

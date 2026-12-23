@@ -8,7 +8,15 @@ from core.model import Property, AssetImage, PropertyUnit, GeneralInspection
 from schemas.property import PropertyCreate, PropertyUpdate
 
 class PropertyService:
-    def create_property(self, db: Session, seller_id: UUID, property_data: PropertyCreate) -> Property:
+    def create_property(
+        self,
+        db: Session,
+        seller_id: UUID,
+        property_data: PropertyCreate,
+        *,
+        lifecycle_status: str = "published",
+        lifecycle_reason: Optional[str] = None,
+    ) -> Property:
         new_property = Property(
             seller_id=seller_id,
             title=property_data.title,
@@ -24,7 +32,9 @@ class PropertyService:
             amenities=property_data.amenities,
             latitude=property_data.latitude,
             longitude=property_data.longitude,
-            status="available"
+            lifecycle_status=lifecycle_status,
+            lifecycle_reason=lifecycle_reason,
+            status="available" if lifecycle_status == "published" else "disabled",
         )
         db.add(new_property)
         db.flush()

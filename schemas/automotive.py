@@ -44,6 +44,7 @@ class CarUnitResponse(CarUnitBase):
 class CarCreate(CarBase):
     units: List[CarUnitCreate] # Initial stock units
     images: Optional[List[AssetImageCreate]] = None
+    save_as_draft: Optional[bool] = None
 
 class CarUpdate(BaseModel):
     brand: Optional[str] = None
@@ -59,6 +60,8 @@ class CarResponse(CarBase):
     id: UUID
     seller_id: UUID
     status: str
+    lifecycle_status: str = "published"
+    lifecycle_reason: Optional[str] = None
     units: List[CarUnitResponse] = []
     images: List[AssetImageResponse] = []
     created_at: datetime

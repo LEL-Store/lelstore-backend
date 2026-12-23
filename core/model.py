@@ -234,6 +234,17 @@ class StoreProfile(Base):
     application_submitted_at = Column(TIMESTAMP, nullable=True)
     status_reason = Column(Text, nullable=True)
 
+    # Step 6: KYC identity details (business owner / authorised representative).
+    full_legal_name = Column(String(255), nullable=True)
+    date_of_birth = Column(Date, nullable=True)
+    id_type = Column(String(50), nullable=True)
+    id_number = Column(String(100), nullable=True)
+    identity_document_storage_key = Column(String(512), nullable=True)
+    identity_document_filename = Column(String(255), nullable=True)
+    identity_document_content_type = Column(String(100), nullable=True)
+    identity_document_size_bytes = Column(Integer, nullable=True)
+    identity_document_uploaded_at = Column(TIMESTAMP, nullable=True)
+
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
@@ -335,6 +346,11 @@ class SellerDeliveryState(Base):
             "delivery_price IS NULL OR delivery_price >= 0",
             name="ck_seller_delivery_price_non_negative",
         ),
+        CheckConstraint(
+            "estimated_days_min IS NULL OR estimated_days_max IS NULL "
+            "OR estimated_days_max >= estimated_days_min",
+            name="ck_seller_delivery_days_range",
+        ),
     )
 
     id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
@@ -349,6 +365,9 @@ class SellerDeliveryState(Base):
     state_name = Column(String(100), nullable=False)
     delivery_price = Column(Numeric(15, 2), nullable=True)
     is_active = Column(Boolean, nullable=False, default=True)
+    # Step 6: estimated delivery window shown next to the price.
+    estimated_days_min = Column(Integer, nullable=True)
+    estimated_days_max = Column(Integer, nullable=True)
 
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(
@@ -494,6 +513,18 @@ class Product(Base):
     status = Column(Enum("active", "inactive", "out_of_stock",
                     name="product_status"), default="active")
     amenities = Column(JSON, nullable=True, default=list)
+    # Step 6: listing lifecycle/moderation (independent of the storefront status).
+    lifecycle_status = Column(String(20), nullable=False, default="published", server_default="published")
+    lifecycle_reason = Column(Text, nullable=True)
+    # Step 6: product attributes shown on the seller listing form.
+    brand = Column(String(120), nullable=True)
+    condition = Column(String(50), nullable=True)
+    colour = Column(String(80), nullable=True)
+    size_variant = Column(String(120), nullable=True)
+    warranty = Column(String(120), nullable=True)
+    key_attributes = Column(JSON, nullable=True, default=list)
+    # Step 6: public product detail views.
+    views_count = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
     ), onupdate=func.current_timestamp())
@@ -1024,7 +1055,9 @@ class Car(Base):
     monthly_allowed = Column(Boolean, nullable=False, default=True)
 
     status = Column(Enum("available", "out_of_stock", name="car_listing_status"), default="available")
-    
+    lifecycle_status = Column(String(20), nullable=False, default="published", server_default="published")
+    lifecycle_reason = Column(Text, nullable=True)
+
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
@@ -1080,7 +1113,9 @@ class Property(Base):
     listing_type = Column(Enum("sale", "rental", "professional", name="listing_type"), default="sale")
     status = Column(Enum("available", "pending_inspection", "property_inspected", "awaiting_payment", 
                         "reserved", "sold", "rented", "under_financing", "acquired", "disabled", name="property_status"), default="available")
-    
+    lifecycle_status = Column(String(20), nullable=False, default="published", server_default="published")
+    lifecycle_reason = Column(Text, nullable=True)
+
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 

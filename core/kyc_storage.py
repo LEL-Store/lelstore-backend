@@ -49,11 +49,11 @@ def _detect_type(upload: UploadFile) -> tuple[str, str]:
     )
 
 
-def save_upload(seller_id, upload: UploadFile) -> dict:
+def save_upload(seller_id, upload: UploadFile, *, max_mb: int | None = None) -> dict:
     """Validate and persist an upload, returning metadata for the DB row."""
     content_type, suffix = _detect_type(upload)
 
-    max_mb = int(settings.KYC_MAX_FILE_MB)
+    max_mb = int(max_mb if max_mb is not None else settings.KYC_MAX_FILE_MB)
     max_bytes = max_mb * 1024 * 1024
     data = upload.file.read(max_bytes + 1) if max_bytes > 0 else upload.file.read()
 

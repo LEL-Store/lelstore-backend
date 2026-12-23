@@ -509,3 +509,200 @@ def test_non_admin_cannot_moderate_listings(client, db):
         json={"action": "disable", "reason": "self"},
     )
     assert response.status_code == 403
+
+
+# ---------------- Step 6: lifecycle, attributes and views ----------------
+
+
+def _moderate(client, admin, asset_type, listing_id, action, reason=None):
+    payload = {"action": action}
+    if reason:
+        payload["reason"] = reason
+    return client.post(
+        f"/admin/listings/{asset_type}/{listing_id}/moderate",
+        headers=_auth(admin),
+        json=payload,
+    )
+
+
+def test_seller_listing_lifecycle_and_attributes(client, db):
+    admin = _admin_token(db)
+    token, seller_id = _register(client, db, "retailer")
+    _activate(db, seller_id)
+    category = _category(db)
+
+    payload = {
+        **_product_payload(category.id, name="Attribute Phone"),
+        "brand": "Samsung",
+        "condition": "New",
+        "colour": "Black",
+        "size_variant": "256GB",
+        "warranty": "1 year",
+        "key_attributes": ["5G", "Dual SIM"],
+    }
+    created = client.post("/seller/products", headers=_auth(token), json=payload)
+    assert created.status_code == 201, created.text
+    product = created.json()["data"]
+    assert product["lifecycle_status"] == "pending_review"
+    assert product["status"] == "inactive"
+    assert product["brand"] == "Samsung"
+    assert product["condition"] == "New"
+    assert product["colour"] == "Black"
+    assert product["size_variant"] == "256GB"
+    assert product["warranty"] == "1 year"
+    assert product["key_attributes"] == ["5G", "Dual SIM"]
+
+    # Pending review listings are not on the storefront yet.
+    assert client.get("/products/").json()["data"] == []
+
+    # Seller can edit while under review and the attributes persist.
+    updated = client.put(
+        f"/seller/products/{product['id']}",
+        headers=_auth(token),
+        json={"colour": "Blue", "key_attributes": ["Wi-Fi 6", "USB-C"]},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["data"]["colour"] == "Blue"
+    assert updated.json()["data"]["key_attributes"] == ["Wi-Fi 6", "USB-C"]
+
+    # Pause is only valid once published; approve takes it live.
+    assert client.patch(
+        f"/seller/products/{product['id']}/lifecycle",
+        headers=_auth(token),
+        json={"action": "pause"},
+    ).status_code == 400
+    approved = _moderate(client, admin, "product", product["id"], "approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["data"]["status"] == "active"
+    assert approved.json()["data"]["lifecycle_status"] == "published"
+    listed_ids = [p["id"] for p in client.get("/products/").json()["data"]]
+    assert product["id"] in listed_ids
+
+    paused = client.patch(
+        f"/seller/products/{product['id']}/lifecycle",
+        headers=_auth(token),
+        json={"action": "pause"},
+    )
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["data"]["lifecycle_status"] == "paused"
+    assert paused.json()["data"]["status"] == "inactive"
+    assert product["id"] not in [p["id"] for p in client.get("/products/").json()["data"]]
+
+    resumed = client.patch(
+        f"/seller/products/{product['id']}/lifecycle",
+        headers=_auth(token),
+        json={"action": "resume"},
+    )
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["data"]["lifecycle_status"] == "published"
+    assert resumed.json()["data"]["status"] == "active"
+
+    # Admin can reject with a reason; the seller can edit and resubmit.
+    rejected = _moderate(
+        client, admin, "product", product["id"], "reject", "Image is unclear"
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["data"]["lifecycle_status"] == "rejected"
+    assert rejected.json()["data"]["status"] == "inactive"
+    assert client.get(f"/products/{product['id']}").json()["data"]["lifecycle_status"] == "rejected"
+
+    assert _moderate(
+        client, admin, "product", product["id"], "reject"
+    ).status_code == 400
+
+    # A rejected listing can be edited and resubmitted, then approved.
+    edited = client.put(
+        f"/seller/products/{product['id']}",
+        headers=_auth(token),
+        json={"description": "Better photos added"},
+    )
+    assert edited.status_code == 200, edited.text
+    resubmitted = client.patch(
+        f"/seller/products/{product['id']}/lifecycle",
+        headers=_auth(token),
+        json={"action": "submit"},
+    )
+    assert resubmitted.status_code == 200, resubmitted.text
+    assert resubmitted.json()["data"]["lifecycle_status"] == "pending_review"
+    assert resubmitted.json()["data"]["lifecycle_reason"] is None
+    assert _moderate(
+        client, admin, "product", product["id"], "approve"
+    ).json()["data"]["lifecycle_status"] == "published"
+
+
+def test_draft_listing_save_submit_and_views(client, db):
+    admin = _admin_token(db)
+    token, seller_id = _register(client, db, "retailer")
+    _activate(db, seller_id)
+    category = _category(db)
+
+    created = client.post(
+        "/seller/products",
+        headers=_auth(token),
+        json={**_product_payload(category.id, name="Draft Phone"), "save_as_draft": True},
+    )
+    assert created.status_code == 201, created.text
+    product = created.json()["data"]
+    assert product["lifecycle_status"] == "draft"
+    assert product["status"] == "inactive"
+
+    draft_list = client.get(
+        "/seller/products?lifecycle_status=draft", headers=_auth(token)
+    ).json()["data"]
+    assert [p["id"] for p in draft_list] == [product["id"]]
+
+    submitted = client.patch(
+        f"/seller/products/{product['id']}/lifecycle",
+        headers=_auth(token),
+        json={"action": "submit"},
+    )
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["data"]["lifecycle_status"] == "pending_review"
+    assert client.patch(
+        f"/seller/products/{product['id']}/lifecycle",
+        headers=_auth(token),
+        json={"action": "submit"},
+    ).status_code == 400
+
+    # Public product detail opens increment the seller-visible views counter.
+    first = client.get(f"/products/{product['id']}")
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["views_count"] == 1
+    second = client.get(f"/products/{product['id']}")
+    assert second.json()["data"]["views_count"] == 2
+    seller_view = client.get("/seller/products", headers=_auth(token)).json()["data"][0]
+    assert seller_view["views_count"] == 2
+
+
+def test_car_and_property_creation_go_through_review(client, db):
+    admin = _admin_token(db)
+    dealer_token, dealer_id = _register(client, db, "car_dealer")
+    agent_token, agent_id = _register(client, db, "real_agent", business_name="Ada Homes")
+    _activate(db, dealer_id)
+    _activate(db, agent_id)
+
+    car = client.post(
+        "/seller/cars", headers=_auth(dealer_token), json=_car_payload("VINSTEP6001")
+    ).json()["data"]
+    assert car["lifecycle_status"] == "pending_review"
+    assert car["status"] == "out_of_stock"
+    assert _moderate(client, admin, "car", car["id"], "approve").json()["data"]["status"] == "available"
+    paused = client.patch(
+        f"/seller/cars/{car['id']}/lifecycle",
+        headers=_auth(dealer_token),
+        json={"action": "pause"},
+    )
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["data"]["status"] == "out_of_stock"
+
+    prop = client.post(
+        "/seller/properties", headers=_auth(agent_token), json=_property_payload("Step 6 Villa")
+    ).json()["data"]
+    assert prop["lifecycle_status"] == "pending_review"
+    assert prop["status"] == "disabled"
+    assert _moderate(client, admin, "property", prop["id"], "approve").json()["data"]["status"] == "available"
+    rejected = _moderate(
+        client, admin, "property", prop["id"], "reject", "Wrong documents"
+    )
+    assert rejected.json()["data"]["lifecycle_status"] == "rejected"
+    assert rejected.json()["data"]["status"] == "disabled"

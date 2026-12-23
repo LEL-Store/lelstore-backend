@@ -8,7 +8,8 @@ Ownership always comes from the authenticated user via `get_current_seller`;
 no endpoint accepts a client-supplied seller id.
 """
 
-from typing import List
+from datetime import date
+from typing import List, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
@@ -25,6 +26,7 @@ from core.seller_service import seller_service
 from core.store_service import get_current_seller
 from db.session import get_db
 from schemas.seller import (
+    SellerIdentityResponse,
     SellerKycDocumentResponse,
     SellerKycOverviewResponse,
     SellerOnboardingResponse,
@@ -145,6 +147,48 @@ def get_kyc_overview(
 ):
     """The seller's checklist: active requirements, uploaded docs, gaps."""
     return seller_service.overview(db, seller)
+
+
+@router.put("/kyc/identity", response_model=SellerIdentityResponse)
+def update_kyc_identity(
+    full_legal_name: str = Form(...),
+    date_of_birth: date = Form(...),
+    id_type: str = Form(...),
+    id_number: str = Form(...),
+    file: Optional[UploadFile] = File(None),
+    seller=Depends(get_current_seller),
+    db: Session = Depends(get_db),
+):
+    """Save the identity details of the business owner/representative.
+
+    The document upload is optional so fields can be corrected without
+    replacing an already uploaded file. PDF/JPEG/PNG up to 5 MB.
+    """
+    seller = seller_service.update_identity(
+        db,
+        seller,
+        full_legal_name=full_legal_name,
+        date_of_birth=date_of_birth,
+        id_type=id_type,
+        id_number=id_number,
+        upload=file,
+    )
+    seller_logger.info(f"Seller identity updated: seller={seller.id}")
+    return seller_service.identity_payload(seller)
+
+
+@router.get("/kyc/identity/document")
+def download_kyc_identity_document(
+    seller=Depends(get_current_seller),
+):
+    """Download the caller's own uploaded identity document."""
+    meta = seller_service.get_identity_document(seller)
+    path = resolve_path(meta["storage_key"])
+    return FileResponse(
+        path,
+        media_type=meta["content_type"],
+        filename=meta["filename"],
+    )
 
 
 @router.get("/kyc/documents", response_model=List[SellerKycDocumentResponse])

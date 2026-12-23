@@ -538,3 +538,129 @@ def test_admin_seller_detail_includes_documents(client, db):
     assert len(body["documents"]) == 1
     assert body["documents"][0]["requirement"]["name"] == "Government ID"
     assert db.query(SellerKycDocument).count() == 1
+
+
+# ---------------- Step 6: seller identity details ----------------
+
+
+def _identity(
+    client,
+    token,
+    *,
+    filename="identity.png",
+    content=b"\x89PNG\r\n\x1a\nfake-png-bytes",
+    content_type="image/png",
+    include_file=True,
+    **overrides,
+):
+    data = {
+        "full_legal_name": "Ada Chidinma Seller",
+        "date_of_birth": "1990-05-14",
+        "id_type": "nin",
+        "id_number": "12345678901",
+    }
+    data.update({k: str(v) for k, v in overrides.items()})
+    files = {"file": (filename, content, content_type)} if include_file else None
+    return client.put(
+        "/seller/kyc/identity", headers=_auth(token), data=data, files=files
+    )
+
+
+def test_seller_saves_identity_details_and_document(client, db):
+    token, _, _ = _register(client, db)
+
+    before = client.get("/seller/kyc", headers=_auth(token)).json()
+    assert before["identity"]["complete"] is False
+    assert before["identity"]["full_legal_name"] is None
+
+    saved = _identity(client, token)
+    assert saved.status_code == 200, saved.text
+    identity = saved.json()
+    assert identity["complete"] is True
+    assert identity["full_legal_name"] == "Ada Chidinma Seller"
+    assert identity["date_of_birth"] == "1990-05-14"
+    assert identity["id_type"] == "nin"
+    assert identity["id_number"] == "12345678901"
+    assert identity["document"]["original_filename"] == "identity.png"
+    assert identity["document"]["content_type"] == "image/png"
+    assert identity["document"]["size_bytes"] == len(
+        b"\x89PNG\r\n\x1a\nfake-png-bytes"
+    )
+    assert identity["document"]["uploaded_at"] is not None
+
+    overview = client.get("/seller/kyc", headers=_auth(token)).json()
+    assert overview["identity"] == identity
+
+    download = client.get(
+        "/seller/kyc/identity/document", headers=_auth(token)
+    )
+    assert download.status_code == 200
+    assert download.headers["content-type"] == "image/png"
+    assert download.content == b"\x89PNG\r\n\x1a\nfake-png-bytes"
+
+    # Updating text fields without replacing the file keeps the document.
+    updated = _identity(
+        client,
+        token,
+        include_file=False,
+        full_legal_name="Ada C. Seller",
+        id_type="passport",
+    )
+    assert updated.status_code == 200, updated.text
+    body = updated.json()
+    assert body["full_legal_name"] == "Ada C. Seller"
+    assert body["id_type"] == "passport"
+    assert body["document"]["original_filename"] == "identity.png"
+    assert body["complete"] is True
+
+    # Replacing the file swaps the stored document.
+    replaced = _identity(
+        client,
+        token,
+        filename="passport.pdf",
+        content=b"%PDF-1.4 passport",
+        content_type="application/pdf",
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["document"]["original_filename"] == "passport.pdf"
+    download = client.get("/seller/kyc/identity/document", headers=_auth(token))
+    assert download.content == b"%PDF-1.4 passport"
+
+
+def test_identity_validation_and_privacy(client, db):
+    first_token, _, first_email = _register(client, db)
+    second_token, _, _ = _register(client, db, business_name="Bola Phones")
+
+    # First save requires a document.
+    assert _identity(client, first_token, include_file=False).status_code == 400
+    # Unsupported type and future date are rejected.
+    assert _identity(
+        client, first_token, filename="id.exe", content=b"MZ", content_type="application/octet-stream"
+    ).status_code == 400
+    assert _identity(client, first_token, date_of_birth="2999-01-01").status_code == 400
+    assert _identity(client, first_token, id_type="library_card").status_code == 400
+    assert client.get("/seller/kyc", headers=_auth(first_token)).json()["identity"]["complete"] is False
+
+    # 5 MB cap on identity document uploads.
+    too_big = _identity(
+        client,
+        first_token,
+        content=b"x" * (5 * 1024 * 1024 + 1),
+    )
+    assert too_big.status_code == 413, too_big.text
+
+    saved = _identity(client, first_token)
+    assert saved.status_code == 200, saved.text
+    # Another seller cannot download the first seller's identity document.
+    assert client.get(
+        "/seller/kyc/identity/document", headers=_auth(second_token)
+    ).status_code == 404
+    assert client.get("/seller/kyc", headers=_auth(second_token)).json()["identity"]["complete"] is False
+
+    # Identity details are locked once the application is under review.
+    admin = _admin_token(db)
+    requirement_id = _requirement(client, admin, "Government ID")
+    _upload(client, first_token, requirement_id)
+    _verify_email(db, first_email)
+    assert _submit(client, first_token).status_code == 200
+    assert _identity(client, first_token).status_code == 409

@@ -126,7 +126,11 @@ def test_top_products_and_stock_alerts(client, db):
     assert data["top_by_units"][0]["units"] == 2
     assert [p["product_id"] for p in data["stock"]["low_stock"]] == [str(low.id)]
     assert str(empty.id) in [p["product_id"] for p in data["stock"]["out_of_stock"]]
-    assert "conversion" not in str(data).lower().replace("product views and conversion are not tracked", "")
+    # Views are tracked now; conversion is still not returned as a metric.
+    assert data["listing_performance"][0]["views"] == 0
+    assert data["total_views"] == 0
+    assert "conversion_percent" not in str(data).lower()
+    assert not any("conversion" in k.lower() for k in data)
 
 
 def test_dashboard(client, db):
@@ -145,6 +149,8 @@ def test_dashboard(client, db):
     data = _get(client, token, "/seller/dashboard")
     assert data["orders_waiting"]["count"] == 1 and data["orders_waiting"]["oldest_age_hours"] is not None
     assert data["sales"]["today"] == {"gross_sales": "4000.00", "net": "4100.00", "paid_orders": 1}
+    assert data["sales"]["lifetime"] == {"gross_sales": "4000.00", "net": "4100.00", "paid_orders": 1}
+    assert data["product_views"] == 0
     assert data["balance"]["held"] == "4100.00" and data["balance"]["min_payout_amount"] == "1000.00"
     assert data["active_listings"]["products"] >= 1
     kinds = {a["type"] for a in data["needs_attention"]}
@@ -167,3 +173,43 @@ def test_admin_can_view_a_sellers_analytics(client, db):
     seller_token = _seller_token(db, ctx["a"])
     assert client.get(f"/admin/sellers/{ctx['b'].id}/analytics", headers=_auth(seller_token)).status_code == 403
     assert client.get("/seller/analytics", headers=_auth(ctx["token"])).status_code == 403
+
+
+def test_product_views_and_listing_performance(client, db):
+    ctx = _paid_mixed_order(client, db)
+    token = _seller_token(db, ctx["a"])
+    group = _group(db, ctx["order"], ctx["a"])
+    product = group.items[0].product
+
+    # Each public detail open is counted and returned on the product.
+    for expected in (1, 2, 3):
+        detail = client.get(f"/products/{product.id}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["data"]["views_count"] == expected
+    assert client.get(f"/products/{product.id}").json()["data"]["views_count"] == 4
+
+    data = _get(client, token, "/seller/analytics")
+    assert data["total_views"] == 4
+    performance = data["listing_performance"]
+    assert performance[0]["product_id"] == str(product.id)
+    assert performance[0]["views"] == 4
+    assert performance[0]["units_sold"] == 2
+    assert data["top_by_revenue"][0]["views"] == 4
+    assert data["top_by_units"][0]["views"] == 4
+
+
+def test_dashboard_lifetime_totals_and_views(client, db):
+    ctx = _paid_mixed_order(client, db)
+    token = _seller_token(db, ctx["a"])
+    group = _group(db, ctx["order"], ctx["a"])
+    product = group.items[0].product
+    assert client.get(f"/products/{product.id}").status_code == 200
+
+    data = _get(client, token, "/seller/dashboard")
+    assert data["sales"]["last_30_days"]["gross_sales"] == "4000.00"
+    assert data["sales"]["lifetime"] == {
+        "gross_sales": "4000.00",
+        "net": "4100.00",
+        "paid_orders": 1,
+    }
+    assert data["product_views"] == 1

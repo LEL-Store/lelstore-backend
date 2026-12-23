@@ -16,6 +16,8 @@ class SellerDeliveryStateUpsert(BaseModel):
 
     delivery_price: Optional[Decimal] = None
     is_active: bool = True
+    estimated_days_min: Optional[int] = Field(None, ge=0, le=365)
+    estimated_days_max: Optional[int] = Field(None, ge=0, le=365)
 
 
 class SellerDeliveryBulkItem(SellerDeliveryStateUpsert):
@@ -31,6 +33,8 @@ class SellerDeliveryStateResponse(BaseModel):
     state_name: str
     delivery_price: Optional[Decimal]
     is_active: bool
+    estimated_days_min: Optional[int] = None
+    estimated_days_max: Optional[int] = None
     created_at: datetime
     updated_at: datetime
 
@@ -42,6 +46,8 @@ class SellerDeliveryOverviewItem(BaseModel):
     state_name: str
     delivery_price: Optional[Decimal]
     is_active: bool
+    estimated_days_min: Optional[int] = None
+    estimated_days_max: Optional[int] = None
     configured: bool
 
 

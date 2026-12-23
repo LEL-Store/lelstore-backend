@@ -62,6 +62,37 @@ class SellerDeliveryService:
             )
         return price
 
+    def _days(
+        self,
+        days_min: Optional[int],
+        days_max: Optional[int],
+    ) -> tuple[Optional[int], Optional[int]]:
+        if days_min is None and days_max is None:
+            return None, None
+        if days_min is None or days_max is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide both a minimum and maximum estimated delivery time",
+            )
+        try:
+            lo, hi = int(days_min), int(days_max)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Estimated delivery days must be whole numbers",
+            )
+        if lo < 0 or hi < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Estimated delivery days cannot be negative",
+            )
+        if hi < lo:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Maximum estimated delivery days cannot be less than the minimum",
+            )
+        return lo, hi
+
     def list_for_seller(
         self, db: Session, seller_id: UUID
     ) -> List[SellerDeliveryState]:
@@ -85,6 +116,8 @@ class SellerDeliveryService:
                     "state_name": state_name,
                     "delivery_price": row.delivery_price if row else None,
                     "is_active": bool(row.is_active) if row else False,
+                    "estimated_days_min": row.estimated_days_min if row else None,
+                    "estimated_days_max": row.estimated_days_max if row else None,
                     "configured": row is not None,
                 }
             )
@@ -101,9 +134,12 @@ class SellerDeliveryService:
         state_name: str,
         delivery_price: Optional[Decimal],
         is_active: bool = True,
+        estimated_days_min: Optional[int] = None,
+        estimated_days_max: Optional[int] = None,
     ) -> SellerDeliveryState:
         canonical = self._canonical(state_name)
         price = self._price(delivery_price, is_active)
+        days_min, days_max = self._days(estimated_days_min, estimated_days_max)
         row = (
             db.query(SellerDeliveryState)
             .filter(
@@ -115,12 +151,16 @@ class SellerDeliveryService:
         if row:
             row.delivery_price = price
             row.is_active = is_active
+            row.estimated_days_min = days_min
+            row.estimated_days_max = days_max
         else:
             row = SellerDeliveryState(
                 seller_id=seller_id,
                 state_name=canonical,
                 delivery_price=price,
                 is_active=is_active,
+                estimated_days_min=days_min,
+                estimated_days_max=days_max,
             )
             db.add(row)
         db.commit()
@@ -143,11 +183,16 @@ class SellerDeliveryService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Duplicate state in request: {canonical}",
                 )
+            days_min, days_max = self._days(
+                item.get("estimated_days_min"), item.get("estimated_days_max")
+            )
             prepared[canonical] = {
                 "delivery_price": self._price(
                     item.get("delivery_price"), item.get("is_active", True)
                 ),
                 "is_active": item.get("is_active", True),
+                "estimated_days_min": days_min,
+                "estimated_days_max": days_max,
             }
 
         rows = []
@@ -163,12 +208,16 @@ class SellerDeliveryService:
             if row:
                 row.delivery_price = values["delivery_price"]
                 row.is_active = values["is_active"]
+                row.estimated_days_min = values["estimated_days_min"]
+                row.estimated_days_max = values["estimated_days_max"]
             else:
                 row = SellerDeliveryState(
                     seller_id=seller_id,
                     state_name=canonical,
                     delivery_price=values["delivery_price"],
                     is_active=values["is_active"],
+                    estimated_days_min=values["estimated_days_min"],
+                    estimated_days_max=values["estimated_days_max"],
                 )
                 db.add(row)
             rows.append(row)

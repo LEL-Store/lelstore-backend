@@ -41,6 +41,8 @@ class PropertyResponse(PropertyBase):
     id: UUID
     seller_id: UUID
     status: str
+    lifecycle_status: str = "published"
+    lifecycle_reason: Optional[str] = None
     images: List[AssetImageResponse] = []
     units: List[PropertyUnitResponse] = []
     created_at: datetime
@@ -56,6 +58,7 @@ class PropertyUnitCreate(BaseModel):
 class PropertyCreate(PropertyBase):
     images: Optional[List[AssetImageCreate]] = None
     units: Optional[List[PropertyUnitCreate]] = None
+    save_as_draft: Optional[bool] = None
 
 class PropertyUpdate(BaseModel):
     title: Optional[str] = None

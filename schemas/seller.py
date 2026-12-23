@@ -6,9 +6,9 @@ upload against those requirements. Nothing about required documents is
 hardcoded per seller type.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
-from typing import List, Optional
+from typing import List, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -206,6 +206,26 @@ class SellerKycChecklistItem(BaseModel):
     satisfied: bool
 
 
+class SellerIdentityDocumentResponse(BaseModel):
+    original_filename: str
+    content_type: str
+    size_bytes: int
+    uploaded_at: Optional[datetime] = None
+
+
+class SellerIdentityResponse(BaseModel):
+    full_legal_name: Optional[str] = None
+    date_of_birth: Optional[date] = None
+    id_type: Optional[str] = None
+    id_number: Optional[str] = None
+    document: Optional[SellerIdentityDocumentResponse] = None
+    complete: bool = False
+
+
+class ListingLifecycleUpdate(BaseModel):
+    action: Literal["submit", "pause", "resume", "draft"]
+
+
 class SellerKycOverviewResponse(BaseModel):
     account_status: str
     kyc_status: str
@@ -215,6 +235,7 @@ class SellerKycOverviewResponse(BaseModel):
     requirements: List[SellerKycChecklistItem] = []
     missing_required: List[str] = []
     can_submit: bool
+    identity: SellerIdentityResponse = Field(default_factory=SellerIdentityResponse)
 
 
 class SellerStatusResponse(BaseModel):

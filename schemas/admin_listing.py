@@ -6,5 +6,5 @@ from pydantic import BaseModel, Field
 
 
 class ListingModerationRequest(BaseModel):
-    action: Literal["disable", "enable", "remove"]
+    action: Literal["disable", "enable", "remove", "approve", "reject"]
     reason: Optional[str] = Field(None, max_length=2000)

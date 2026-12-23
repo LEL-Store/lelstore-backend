@@ -42,7 +42,15 @@ class AutomotiveService:
         db.refresh(unit)
         return unit
 
-    def create_car(self, db: Session, seller_id: UUID, car_data: CarCreate) -> Car:
+    def create_car(
+        self,
+        db: Session,
+        seller_id: UUID,
+        car_data: CarCreate,
+        *,
+        lifecycle_status: str = "published",
+        lifecycle_reason: Optional[str] = None,
+    ) -> Car:
         # Check if any VIN already exists
         vins = [u.vin for u in car_data.units]
         existing = db.query(CarUnit).filter(CarUnit.vin.in_(vins)).first()
@@ -57,7 +65,9 @@ class AutomotiveService:
             price=car_data.price,
             min_deposit_percentage=car_data.min_deposit_percentage,
             monthly_allowed=car_data.monthly_allowed,
-            status="available"
+            lifecycle_status=lifecycle_status,
+            lifecycle_reason=lifecycle_reason,
+            status="available" if lifecycle_status == "published" else "out_of_stock",
         )
         db.add(car_listing)
         db.flush()

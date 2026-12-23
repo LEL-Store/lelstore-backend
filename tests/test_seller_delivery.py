@@ -126,6 +126,8 @@ def test_seller_configures_coverage_and_sees_all_states(client, db):
         "state_name": "Kano",
         "delivery_price": None,
         "is_active": False,
+        "estimated_days_min": None,
+        "estimated_days_max": None,
         "configured": False,
     }
 
@@ -402,3 +404,72 @@ def test_main_store_delivery_is_unaffected(client, db):
     assert resolve_delivery_fee(db, no_override) == Decimal("1000.00")
     assert db.query(DeliveryState).count() == 1
     assert db.query(SellerDeliveryState).count() == 1
+
+
+# ---------------- Step 6: estimated delivery days ----------------
+
+
+def test_estimated_delivery_days_round_trip_and_validation(client, db):
+    token, seller_id = _register(client, db)
+    _activate(db, seller_id)
+
+    created = client.put(
+        "/seller/delivery/states/Lagos",
+        headers=_auth(token),
+        json={
+            "delivery_price": 2500,
+            "is_active": True,
+            "estimated_days_min": 1,
+            "estimated_days_max": 2,
+        },
+    )
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert (body["estimated_days_min"], body["estimated_days_max"]) == (1, 2)
+
+    lagos = _by_state(_overview(client, token))["Lagos"]
+    assert (lagos["estimated_days_min"], lagos["estimated_days_max"]) == (1, 2)
+
+    # One-sided windows and inverted windows are rejected.
+    for days in (
+        {"estimated_days_min": 2},
+        {"estimated_days_max": 3},
+        {"estimated_days_min": 4, "estimated_days_max": 2},
+    ):
+        bad = client.put(
+            "/seller/delivery/states/Oyo",
+            headers=_auth(token),
+            json={"delivery_price": 3000, "is_active": True, **days},
+        )
+        assert bad.status_code == 400, days
+    assert _by_state(_overview(client, token))["Oyo"]["configured"] is False
+
+    # Inactive states clear the price and estimated window.
+    cleared = client.put(
+        "/seller/delivery/states/Lagos",
+        headers=_auth(token),
+        json={"is_active": False},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert (
+        cleared.json()["estimated_days_min"],
+        cleared.json()["estimated_days_max"],
+    ) == (None, None)
+
+    bulk = client.post(
+        "/seller/delivery/states/bulk",
+        headers=_auth(token),
+        json={
+            "states": [
+                {
+                    "state_name": "Oyo",
+                    "delivery_price": 4000,
+                    "estimated_days_min": 2,
+                    "estimated_days_max": 4,
+                }
+            ]
+        },
+    )
+    assert bulk.status_code == 200, bulk.text
+    oyo = _by_state(_overview(client, token))["Oyo"]
+    assert (oyo["estimated_days_min"], oyo["estimated_days_max"]) == (2, 4)

@@ -58,6 +58,8 @@ def upsert_delivery_state(
         state_name,
         body.delivery_price,
         body.is_active,
+        body.estimated_days_min,
+        body.estimated_days_max,
     )
     delivery_logger.info(
         f"Seller {seller.id} delivery state {row.state_name} "

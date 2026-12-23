@@ -20,6 +20,14 @@ class ProductCreate(BaseModel):
     sale_price: Optional[float] = Field(None, gt=0)
     discount_starts_at: Optional[datetime] = None
     discount_ends_at: Optional[datetime] = None
+    # Step 6: listing attributes and create action.
+    brand: Optional[str] = Field(None, max_length=120, strip_whitespace=True)
+    condition: Optional[str] = Field(None, max_length=50, strip_whitespace=True)
+    colour: Optional[str] = Field(None, max_length=80, strip_whitespace=True)
+    size_variant: Optional[str] = Field(None, max_length=120, strip_whitespace=True)
+    warranty: Optional[str] = Field(None, max_length=120, strip_whitespace=True)
+    key_attributes: Optional[List[str]] = Field(None, max_length=50)
+    save_as_draft: Optional[bool] = None
 
     class Config:
         from_attributes = True
@@ -47,6 +55,12 @@ class ProductUpdate(BaseModel):
     discount_ends_at: Optional[datetime] = None
     # Set true to remove an existing discount window/value.
     clear_discount: Optional[bool] = None
+    brand: Optional[str] = Field(None, max_length=120, strip_whitespace=True)
+    condition: Optional[str] = Field(None, max_length=50, strip_whitespace=True)
+    colour: Optional[str] = Field(None, max_length=80, strip_whitespace=True)
+    size_variant: Optional[str] = Field(None, max_length=120, strip_whitespace=True)
+    warranty: Optional[str] = Field(None, max_length=120, strip_whitespace=True)
+    key_attributes: Optional[List[str]] = Field(None, max_length=50)
 
     class Config:
         from_attributes = True
@@ -73,6 +87,15 @@ class ProductResponse(BaseModel):
     discount_ends_at: Optional[datetime] = None
     effective_price: float = 0
     is_on_sale: bool = False
+    lifecycle_status: str = "published"
+    lifecycle_reason: Optional[str] = None
+    brand: Optional[str] = None
+    condition: Optional[str] = None
+    colour: Optional[str] = None
+    size_variant: Optional[str] = None
+    warranty: Optional[str] = None
+    key_attributes: Optional[List[str]] = []
+    views_count: int = 0
     created_at: datetime
     updated_at: datetime
     category: CategoryResponse

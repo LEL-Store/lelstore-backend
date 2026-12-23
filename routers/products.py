@@ -249,6 +249,10 @@ async def add_product(payload: ProductCreate, user=Depends(role_required(["admin
 async def get_product_by_id(product_id: str, db: Session = Depends(get_db)):
     cached = await product_cache.get_detail(product_id)
     if cached is not None:
+        views = product_service.increment_views(db, product_id)
+        if views:
+            cached = {**cached, "data": {**cached.get("data", {}), "views_count": views}}
+            await product_cache.set_detail(product_id, cached)
         return cached
     product = product_service.get_product_by_id(db=db, product_id=product_id)
     if not product:
@@ -256,10 +260,13 @@ async def get_product_by_id(product_id: str, db: Session = Depends(get_db)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Product not found"
         )
+    views = product_service.increment_views(db, product.id)
+    data = ProductResponse.with_discount(product).model_dump(mode="json")
+    data["views_count"] = views or (product.views_count or 0) + 1
     response = {
         "success": True,
         "message": "Product fetched successfully",
-        "data": ProductResponse.with_discount(product).model_dump(mode="json")
+        "data": data,
     }
     await product_cache.set_detail(product_id, response)
     return response

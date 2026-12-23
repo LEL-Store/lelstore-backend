@@ -137,6 +137,14 @@ class ProductService:
         sale_price: Optional[float] = None,
         discount_starts_at=None,
         discount_ends_at=None,
+        brand: Optional[str] = None,
+        condition: Optional[str] = None,
+        colour: Optional[str] = None,
+        size_variant: Optional[str] = None,
+        warranty: Optional[str] = None,
+        key_attributes: Optional[list] = None,
+        lifecycle_status: str = "published",
+        lifecycle_reason: Optional[str] = None,
     ):
         from core.discounts import normalize_discount, validate_window
         pct = normalize_discount(price, discount_percent, sale_price) if (discount_percent not in (None, "") or sale_price not in (None, "")) else None
@@ -144,6 +152,7 @@ class ProductService:
         if pct is None and (discount_starts_at is not None or discount_ends_at is not None):
             raise ValueError("Discount dates require a discount percent or sale price")
         # 1. Create product with default status
+        published = lifecycle_status == "published"
         new_product = Product(
             name=name,
             price=price,
@@ -155,7 +164,17 @@ class ProductService:
             discount_percent=float(pct) if pct is not None else None,
             discount_starts_at=discount_starts_at,
             discount_ends_at=discount_ends_at,
-            status="active" if stock_quantity > 0 else "out_of_stock"
+            brand=brand,
+            condition=condition,
+            colour=colour,
+            size_variant=size_variant,
+            warranty=warranty,
+            key_attributes=key_attributes or [],
+            lifecycle_status=lifecycle_status,
+            lifecycle_reason=lifecycle_reason,
+            status=(
+                "active" if stock_quantity > 0 else "out_of_stock"
+            ) if published else "inactive",
         )
         db.add(new_product)
         db.flush()  # assign ID
@@ -200,6 +219,27 @@ class ProductService:
 
         return products, count
 
+    def increment_views(self, db: Session, product_id: UUID) -> int:
+        """Count one public product-detail view and return the new total."""
+        updated = (
+            db.query(Product)
+            .filter(Product.id == product_id)
+            .update(
+                {Product.views_count: func.coalesce(Product.views_count, 0) + 1},
+                synchronize_session=False,
+            )
+        )
+        if not updated:
+            db.rollback()
+            return 0
+        db.commit()
+        return int(
+            db.query(Product.views_count)
+            .filter(Product.id == product_id)
+            .scalar()
+            or 0
+        )
+
     def update_product_stock(self, db: Session, product_id: UUID, new_stock: int):
         product = db.query(Product).filter(Product.id == product_id).first()
         if not product:
@@ -226,6 +266,7 @@ class ProductService:
             # If product has order history, mark as inactive instead of deleting
             logger.info(f"Product {product_id} has order history, marking as inactive instead of deleting")
             product.status = "inactive"
+            product.lifecycle_status = "paused"
             product.name = f"[DELETED] {product.name}"  # Mark as deleted for reference
             db.commit()
             db.refresh(product)

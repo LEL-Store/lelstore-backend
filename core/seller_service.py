@@ -13,7 +13,7 @@ submitted yet (`pending`, no timestamp) from one under review (`pending`, with
 a timestamp). A rejected seller can resubmit after correcting documents.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Optional, Tuple
 from uuid import UUID
 
@@ -41,6 +41,8 @@ from schemas.seller import (
 # Account states in which KYC documents are editable.
 EDITABLE_ACCOUNT_STATUSES = ("pending", "rejected")
 EDITABLE_KYC_STATUSES = ("pending", "rejected")
+IDENTITY_MAX_FILE_MB = 5
+ID_TYPES = ("nin", "passport", "drivers_license", "voter_id")
 
 
 def _awaiting_review(seller: StoreProfile) -> bool:
@@ -207,6 +209,116 @@ class SellerService:
             "requirements": items,
             "missing_required": missing,
             "can_submit": can_submit,
+            "identity": self.identity_payload(seller),
+        }
+
+    # ---------------- Identity details (Step 6) ----------------
+
+    def identity_payload(self, seller: StoreProfile) -> dict:
+        document = None
+        if seller.identity_document_storage_key:
+            document = {
+                "original_filename": seller.identity_document_filename or "",
+                "content_type": seller.identity_document_content_type or "",
+                "size_bytes": int(seller.identity_document_size_bytes or 0),
+                "uploaded_at": seller.identity_document_uploaded_at,
+            }
+        complete = bool(
+            (seller.full_legal_name or "").strip()
+            and seller.date_of_birth is not None
+            and (seller.id_type or "").strip()
+            and (seller.id_number or "").strip()
+            and seller.identity_document_storage_key
+        )
+        return {
+            "full_legal_name": seller.full_legal_name,
+            "date_of_birth": seller.date_of_birth,
+            "id_type": seller.id_type,
+            "id_number": seller.id_number,
+            "document": document,
+            "complete": complete,
+        }
+
+    def update_identity(
+        self,
+        db: Session,
+        seller: StoreProfile,
+        *,
+        full_legal_name: str,
+        date_of_birth: date,
+        id_type: str,
+        id_number: str,
+        upload: Optional[UploadFile] = None,
+    ) -> StoreProfile:
+        self._assert_documents_editable(seller)
+        full_legal_name = (full_legal_name or "").strip()
+        if not full_legal_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Full legal name is required",
+            )
+        id_type = (id_type or "").strip().lower()
+        if id_type not in ID_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Choose a valid ID type",
+            )
+        id_number = (id_number or "").strip()
+        if not id_number:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="ID number is required",
+            )
+        if date_of_birth and date_of_birth > datetime.utcnow().date():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Date of birth cannot be in the future",
+            )
+
+        old_key = seller.identity_document_storage_key
+        if upload is None and not old_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Identity document is required",
+            )
+        new_key = None
+        if upload is not None:
+            metadata = save_upload(
+                seller.id, upload, max_mb=IDENTITY_MAX_FILE_MB
+            )
+            new_key = metadata["storage_key"]
+            seller.identity_document_storage_key = metadata["storage_key"]
+            seller.identity_document_filename = metadata["original_filename"]
+            seller.identity_document_content_type = metadata["content_type"]
+            seller.identity_document_size_bytes = metadata["size_bytes"]
+            seller.identity_document_uploaded_at = datetime.utcnow()
+
+        seller.full_legal_name = full_legal_name
+        seller.date_of_birth = date_of_birth
+        seller.id_type = id_type
+        seller.id_number = id_number
+        try:
+            db.commit()
+            db.refresh(seller)
+        except Exception:
+            db.rollback()
+            if new_key:
+                delete_file(new_key)
+            raise
+        if new_key and old_key and old_key != new_key:
+            delete_file(old_key)
+        return seller
+
+    def get_identity_document(self, seller: StoreProfile) -> dict:
+        if not seller.identity_document_storage_key:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No identity document uploaded",
+            )
+        return {
+            "storage_key": seller.identity_document_storage_key,
+            "filename": seller.identity_document_filename or "identity-document",
+            "content_type": seller.identity_document_content_type or "application/octet-stream",
         }
 
     def _get_requirement_for_seller(

@@ -23,7 +23,8 @@ from sqlalchemy.orm import Session
 
 from core.automotive_service import automotive_service
 from core.categories import category_service
-from core.model import AssetImage, GeneralAgreement, Order, OrderItem, Product, Property
+from core.listing_lifecycle import apply_lifecycle, transition_seller_lifecycle
+from core.model import AssetImage, Car, GeneralAgreement, Order, OrderItem, Product, Property
 from core.product_cache import invalidate_product
 from core.products import product_service
 from core.property_service import property_service
@@ -39,6 +40,7 @@ from schemas.automotive import (
 )
 from schemas.products import ProductCreate, ProductResponse, ProductUpdate
 from schemas.property import PropertyCreate, PropertyResponse, PropertyUpdate
+from schemas.seller import ListingLifecycleUpdate
 
 router = APIRouter(tags=["Seller Listings"])
 
@@ -83,12 +85,15 @@ def _assert_no_pending_orders(db: Session, product_id) -> None:
 @router.get("/products")
 def list_my_products(
     product_status: Optional[str] = Query(None, alias="status"),
+    lifecycle_status: Optional[str] = Query(None),
     seller=Depends(_retailer),
     db: Session = Depends(get_db),
 ):
     query = db.query(Product).filter(Product.seller_id == seller.id)
     if product_status:
         query = query.filter(Product.status == product_status)
+    if lifecycle_status:
+        query = query.filter(Product.lifecycle_status == lifecycle_status)
     products = query.order_by(Product.created_at.desc()).all()
     return {
         "success": True,
@@ -119,6 +124,7 @@ async def create_my_product(
             detail="You already have a product with this name",
         )
 
+    lifecycle = "draft" if payload.save_as_draft else "pending_review"
     try:
         product = product_service.add_product(
             db=db,
@@ -134,6 +140,13 @@ async def create_my_product(
             sale_price=payload.sale_price,
             discount_starts_at=payload.discount_starts_at,
             discount_ends_at=payload.discount_ends_at,
+            brand=payload.brand,
+            condition=payload.condition,
+            colour=payload.colour,
+            size_variant=payload.size_variant,
+            warranty=payload.warranty,
+            key_attributes=payload.key_attributes,
+            lifecycle_status=lifecycle,
         )
     except ValueError as exc:
         db.rollback()
@@ -211,6 +224,28 @@ async def update_my_product(
         "success": True,
         "message": "Product updated successfully",
         "data": ProductResponse.with_discount(updated),
+    }
+
+
+@router.patch("/products/{product_id}/lifecycle")
+async def update_my_product_lifecycle(
+    product_id: str,
+    body: ListingLifecycleUpdate,
+    seller=Depends(_retailer_write),
+    db: Session = Depends(get_db),
+):
+    product = _own_product(db, seller.id, product_id)
+    if body.action == "pause":
+        _assert_no_pending_orders(db, product.id)
+    new_state = transition_seller_lifecycle("product", product, body.action)
+    apply_lifecycle("product", product, new_state)
+    db.commit()
+    db.refresh(product)
+    await invalidate_product(str(product.id))
+    return {
+        "success": True,
+        "message": "Listing status updated",
+        "data": ProductResponse.with_discount(product),
     }
 
 
@@ -343,7 +378,10 @@ def create_my_car(
     seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
-    car = automotive_service.create_car(db, seller.id, body)
+    lifecycle = "draft" if body.save_as_draft else "pending_review"
+    car = automotive_service.create_car(
+        db, seller.id, body, lifecycle_status=lifecycle
+    )
     return {
         "success": True,
         "message": "Car listing created successfully",
@@ -367,6 +405,33 @@ def update_my_car(
     return {
         "success": True,
         "message": "Car listing updated successfully",
+        "data": CarResponse.model_validate(car),
+    }
+
+
+@router.patch("/cars/{car_id}/lifecycle")
+def update_my_car_lifecycle(
+    car_id: UUID,
+    body: ListingLifecycleUpdate,
+    seller=Depends(_car_dealer_write),
+    db: Session = Depends(get_db),
+):
+    car = (
+        db.query(Car)
+        .filter(Car.id == car_id, Car.seller_id == seller.id)
+        .first()
+    )
+    if not car:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Car not found"
+        )
+    new_state = transition_seller_lifecycle("car", car, body.action)
+    apply_lifecycle("car", car, new_state)
+    db.commit()
+    db.refresh(car)
+    return {
+        "success": True,
+        "message": "Listing status updated",
         "data": CarResponse.model_validate(car),
     }
 
@@ -417,7 +482,10 @@ def create_my_property(
     seller=Depends(_real_agent_write),
     db: Session = Depends(get_db),
 ):
-    prop = property_service.create_property(db, seller.id, body)
+    lifecycle = "draft" if body.save_as_draft else "pending_review"
+    prop = property_service.create_property(
+        db, seller.id, body, lifecycle_status=lifecycle
+    )
     return {
         "success": True,
         "message": "Property created successfully",
@@ -445,6 +513,33 @@ def update_my_property(
     return {
         "success": True,
         "message": "Property updated successfully",
+        "data": PropertyResponse.model_validate(prop),
+    }
+
+
+@router.patch("/properties/{property_id}/lifecycle")
+def update_my_property_lifecycle(
+    property_id: UUID,
+    body: ListingLifecycleUpdate,
+    seller=Depends(_real_agent_write),
+    db: Session = Depends(get_db),
+):
+    prop = (
+        db.query(Property)
+        .filter(Property.id == property_id, Property.seller_id == seller.id)
+        .first()
+    )
+    if not prop:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Property not found"
+        )
+    new_state = transition_seller_lifecycle("property", prop, body.action)
+    apply_lifecycle("property", prop, new_state)
+    db.commit()
+    db.refresh(prop)
+    return {
+        "success": True,
+        "message": "Listing status updated",
         "data": PropertyResponse.model_validate(prop),
     }
 

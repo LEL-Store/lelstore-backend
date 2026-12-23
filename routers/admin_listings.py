@@ -26,6 +26,7 @@ from core.model import (
     Property,
     StoreProfile,
 )
+from core.listing_lifecycle import apply_lifecycle
 from core.notifications_service import create_notification
 from core.product_cache import invalidate_product
 from core.products import product_service
@@ -40,7 +41,7 @@ ASSET_TYPES = {"product", "car", "property"}
 
 def _require_reason(action: str, reason: str | None) -> str:
     reason = (reason or "").strip()
-    if action in {"disable", "remove"} and not reason:
+    if action in {"disable", "remove", "reject"} and not reason:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="A reason is required for this action",
@@ -68,7 +69,13 @@ def _notify(db: Session, seller_id, asset_type: str, action: str, reason: str):
     seller = db.query(StoreProfile).filter(StoreProfile.id == seller_id).first()
     if not seller or not seller.user_id:
         return
-    labels = {"disable": "hidden", "enable": "re-enabled", "remove": "removed"}
+    labels = {
+        "disable": "hidden",
+        "enable": "re-enabled",
+        "remove": "removed",
+        "approve": "approved and published",
+        "reject": "rejected",
+    }
     try:
         create_notification(
             db,
@@ -126,6 +133,18 @@ def _remove_guard(db: Session, asset_type: str, listing_id) -> None:
         )
 
 
+def _apply_moderation(asset_type: str, asset, action: str, reason: str) -> None:
+    """Apply the moderation action to the listing lifecycle and legacy status."""
+    if action == "approve":
+        apply_lifecycle(asset_type, asset, "published")
+    elif action == "reject":
+        apply_lifecycle(asset_type, asset, "rejected", reason)
+    elif action == "disable":
+        apply_lifecycle(asset_type, asset, "paused", reason)
+    elif action == "enable":
+        apply_lifecycle(asset_type, asset, "published")
+
+
 @router.post("/{asset_type}/{listing_id}/moderate")
 async def moderate_listing(
     asset_type: str,
@@ -143,6 +162,7 @@ async def moderate_listing(
 
     reason = _require_reason(body.action, body.reason)
     new_status: str
+    new_lifecycle: str
 
     if asset_type == "product":
         product = db.query(Product).filter(Product.id == listing_id).first()
@@ -168,15 +188,14 @@ async def moderate_listing(
                 )
             product_service.delete_product(db=db, product_id=product.id)
             new_status = "removed"
+            new_lifecycle = "removed"
             await invalidate_product(str(product.id))
         else:
-            product.status = (
-                "inactive"
-                if body.action == "disable"
-                else ("active" if (product.stock_quantity or 0) > 0 else "out_of_stock")
-            )
+            _apply_moderation(asset_type, product, body.action, reason)
             db.commit()
+            db.refresh(product)
             new_status = product.status
+            new_lifecycle = product.lifecycle_status
             await invalidate_product(str(product.id))
 
     elif asset_type == "car":
@@ -191,10 +210,13 @@ async def moderate_listing(
             db.delete(car)
             db.commit()
             new_status = "removed"
+            new_lifecycle = "removed"
         else:
-            car.status = "out_of_stock" if body.action == "disable" else "available"
+            _apply_moderation(asset_type, car, body.action, reason)
             db.commit()
+            db.refresh(car)
             new_status = car.status
+            new_lifecycle = car.lifecycle_status
 
     else:
         prop = db.query(Property).filter(Property.id == listing_id).first()
@@ -209,10 +231,13 @@ async def moderate_listing(
             db.delete(prop)
             db.commit()
             new_status = "removed"
+            new_lifecycle = "removed"
         else:
-            prop.status = "disabled" if body.action == "disable" else "available"
+            _apply_moderation(asset_type, prop, body.action, reason)
             db.commit()
+            db.refresh(prop)
             new_status = prop.status
+            new_lifecycle = prop.lifecycle_status
 
     _audit(db, admin["id"], listing_id, asset_type, body.action, reason)
     _notify(db, seller_id, asset_type, body.action, reason)
@@ -224,6 +249,7 @@ async def moderate_listing(
             "asset_type": asset_type,
             "listing_id": str(listing_id),
             "status": new_status,
+            "lifecycle_status": new_lifecycle,
             "reason": reason or None,
         },
     }
