@@ -567,9 +567,38 @@ def test_admin_seller_detail_includes_documents(client, db):
     assert detail.status_code == 200, detail.text
     body = detail.json()
     assert body["business_name"] == "Ada Gadgets"
+    assert body["identity"]["complete"] is False
     assert len(body["documents"]) == 1
     assert body["documents"][0]["requirement"]["name"] == "Government ID"
     assert db.query(SellerKycDocument).count() == 1
+
+
+def test_admin_can_review_identity_and_download_identity_document(client, db):
+    admin = _admin_token(db)
+    token, seller_id, _ = _register(client, db)
+    _complete_identity(client, token)
+
+    detail = client.get(f"/admin/sellers/{seller_id}", headers=_auth(admin))
+    assert detail.status_code == 200, detail.text
+    identity = detail.json()["identity"]
+    assert identity["complete"] is True
+    assert identity["full_legal_name"] == "Ada Chidinma Seller"
+    assert identity["id_type"] == "nin"
+    assert identity["document"]["original_filename"] == "identity.png"
+
+    download = client.get(
+        f"/admin/sellers/{seller_id}/identity/document", headers=_auth(admin)
+    )
+    assert download.status_code == 200
+    assert download.content == b"\x89PNG\r\n\x1a\nfake-png-bytes"
+    assert download.headers["content-type"] == "image/png"
+
+    assert (
+        client.get(
+            f"/admin/sellers/{seller_id}/identity/document", headers=_auth(token)
+        ).status_code
+        == 403
+    )
 
 
 # ---------------- Step 6: seller identity details ----------------

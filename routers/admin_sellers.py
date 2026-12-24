@@ -125,6 +125,7 @@ def _detail(db: Session, seller_id: UUID) -> AdminSellerDetailResponse:
         store_address=seller.store_address,
         onboarding_completed_at=seller.onboarding_completed_at,
         status_reason=seller.status_reason,
+        identity=seller_service.identity_payload(seller),
         documents=documents,
         history=seller.status_history,
     )
@@ -211,6 +212,21 @@ def download_seller_document(
         path,
         media_type=document.content_type,
         filename=document.original_filename,
+    )
+
+
+@router.get("/{seller_id}/identity/document")
+def download_seller_identity_document(
+    seller_id: UUID,
+    admin=Depends(role_required(["admin"])),
+    db: Session = Depends(get_db),
+):
+    seller = seller_service.get_seller(db, seller_id)
+    meta = seller_service.get_identity_document(seller)
+    return FileResponse(
+        resolve_path(meta["storage_key"]),
+        media_type=meta["content_type"],
+        filename=meta["filename"],
     )
 
 

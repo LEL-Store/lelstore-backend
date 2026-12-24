@@ -306,6 +306,7 @@ class AdminSellerDetailResponse(AdminSellerListItem):
     onboarding_complete: bool = False
     onboarding_completed_at: Optional[datetime] = None
     status_reason: Optional[str] = None
+    identity: SellerIdentityResponse = Field(default_factory=SellerIdentityResponse)
     documents: List[SellerKycDocumentResponse] = []
     history: List[SellerStatusHistoryResponse] = []
 
