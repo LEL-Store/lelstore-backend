@@ -50,6 +50,17 @@ def _awaiting_review(seller: StoreProfile) -> bool:
     return seller.kyc_status == "pending" and seller.application_submitted_at is not None
 
 
+def _identity_complete(seller: StoreProfile) -> bool:
+    """True once all required identity fields and the ID document are saved."""
+    return bool(
+        (seller.full_legal_name or "").strip()
+        and seller.date_of_birth is not None
+        and (seller.id_type or "").strip()
+        and (seller.id_number or "").strip()
+        and seller.identity_document_storage_key
+    )
+
+
 class SellerService:
     # ---------------- Requirement catalog (admin-configured) ----------------
 
@@ -191,6 +202,7 @@ class SellerService:
 
         can_submit = (
             seller_onboarding_service.is_complete(seller)
+            and _identity_complete(seller)
             and seller.account_status in EDITABLE_ACCOUNT_STATUSES
             and seller.kyc_status in EDITABLE_KYC_STATUSES
             and not _awaiting_review(seller)
@@ -223,13 +235,7 @@ class SellerService:
                 "size_bytes": int(seller.identity_document_size_bytes or 0),
                 "uploaded_at": seller.identity_document_uploaded_at,
             }
-        complete = bool(
-            (seller.full_legal_name or "").strip()
-            and seller.date_of_birth is not None
-            and (seller.id_type or "").strip()
-            and (seller.id_number or "").strip()
-            and seller.identity_document_storage_key
-        )
+        complete = _identity_complete(seller)
         return {
             "full_legal_name": seller.full_legal_name,
             "date_of_birth": seller.date_of_birth,
@@ -440,6 +446,12 @@ class SellerService:
             status_code=status.HTTP_400_BAD_REQUEST,
             action="submit KYC",
         )
+
+        if not _identity_complete(seller):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Complete your identity details before submitting KYC",
+            )
 
         requirements = self.list_active_requirements(db, seller.seller_type)
         if not requirements:

@@ -186,6 +186,7 @@ def test_requirements_are_scoped_by_seller_type(client, db):
 def test_submit_requires_configured_requirements(client, db):
     token, _, email = _register(client, db)
     _verify_email(db, email)
+    _complete_identity(client, token)
 
     response = _submit(client, token)
     assert response.status_code == 409
@@ -197,6 +198,7 @@ def test_submit_requires_required_documents(client, db):
     _requirement(client, admin, "Government ID")
     token, _, email = _register(client, db)
     _verify_email(db, email)
+    _complete_identity(client, token)
 
     response = _submit(client, token)
     assert response.status_code == 400
@@ -226,8 +228,14 @@ def test_upload_then_submit_application(client, db):
     )
 
     overview = client.get("/seller/kyc", headers=_auth(token)).json()
-    assert overview["can_submit"] is True
+    assert overview["can_submit"] is False
     assert overview["missing_required"] == []
+    assert overview["identity"]["complete"] is False
+
+    _complete_identity(client, token)
+    overview = client.get("/seller/kyc", headers=_auth(token)).json()
+    assert overview["can_submit"] is True
+    assert overview["identity"]["complete"] is True
     optional = next(
         i for i in overview["requirements"] if i["requirement"]["id"] == optional_id
     )
@@ -239,6 +247,25 @@ def test_upload_then_submit_application(client, db):
     assert submitted.json()["account_status"] == "pending"
     assert submitted.json()["application_submitted_at"] is not None
     assert submitted.json()["can_sell"] is False
+
+
+def test_submit_requires_identity_details(client, db):
+    admin = _admin_token(db)
+    requirement_id = _requirement(client, admin, "Government ID")
+    token, _, email = _register(client, db)
+    _verify_email(db, email)
+    assert _upload(client, token, requirement_id).status_code == 201
+
+    overview = client.get("/seller/kyc", headers=_auth(token)).json()
+    assert overview["can_submit"] is False
+    assert overview["identity"]["complete"] is False
+
+    response = _submit(client, token)
+    assert response.status_code == 400
+    assert "identity" in response.text.lower()
+
+    _complete_identity(client, token)
+    assert client.get("/seller/kyc", headers=_auth(token)).json()["can_submit"] is True
 
 
 def test_upload_rejects_disallowed_file_type(client, db):
@@ -323,6 +350,7 @@ def test_delete_document_only_before_submission(client, db):
     )
 
     replacement = _upload(client, token, requirement_id).json()
+    _complete_identity(client, token)
     assert _submit(client, token).status_code == 200
     assert (
         client.delete(
@@ -358,6 +386,7 @@ def test_admin_approves_seller(client, db):
     requirement_id = _requirement(client, admin)
     token, seller_id, email = _register(client, db)
     _verify_email(db, email)
+    _complete_identity(client, token)
     _upload(client, token, requirement_id)
     _submit(client, token)
 
@@ -386,6 +415,7 @@ def test_admin_rejects_and_seller_can_resubmit(client, db):
     requirement_id = _requirement(client, admin)
     token, seller_id, email = _register(client, db)
     _verify_email(db, email)
+    _complete_identity(client, token)
     _upload(client, token, requirement_id)
     _submit(client, token)
 
@@ -416,6 +446,7 @@ def test_reject_requires_reason(client, db):
     requirement_id = _requirement(client, admin)
     token, seller_id, email = _register(client, db)
     _verify_email(db, email)
+    _complete_identity(client, token)
     _upload(client, token, requirement_id)
     _submit(client, token)
 
@@ -430,6 +461,7 @@ def test_suspend_reinstate_ban(client, db):
     requirement_id = _requirement(client, admin)
     token, seller_id, email = _register(client, db)
     _verify_email(db, email)
+    _complete_identity(client, token)
     _upload(client, token, requirement_id)
     _submit(client, token)
     client.post(f"/admin/sellers/{seller_id}/approve", headers=_auth(admin), json={})
@@ -541,6 +573,11 @@ def test_admin_seller_detail_includes_documents(client, db):
 
 
 # ---------------- Step 6: seller identity details ----------------
+
+
+def _complete_identity(client, token):
+    response = _identity(client, token)
+    assert response.status_code == 200, response.text
 
 
 def _identity(

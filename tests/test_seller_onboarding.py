@@ -101,6 +101,20 @@ def _requirement(db, name="Government ID"):
     return requirement
 
 
+def _identity(client, token):
+    return client.put(
+        "/seller/kyc/identity",
+        headers=_auth(token),
+        data={
+            "full_legal_name": "Ada Chidinma Seller",
+            "date_of_birth": "1990-05-14",
+            "id_type": "nin",
+            "id_number": "12345678901",
+        },
+        files={"file": ("identity.png", b"\x89PNG\r\n\x1a\nfake-png", "image/png")},
+    )
+
+
 def _upload(client, token, requirement_id):
     return client.post(
         "/seller/kyc/documents",
@@ -260,6 +274,7 @@ def test_kyc_submission_requires_onboarding(client, db):
     assert "onboarding" in blocked.json()["message"].lower()
 
     _complete_onboarding(client, token, state.id)
+    assert _identity(client, token).status_code == 200
     assert _upload(client, token, requirement.id).status_code == 201
     submitted = client.post("/seller/kyc/submit", headers=_auth(token))
     assert submitted.status_code == 200, submitted.text
