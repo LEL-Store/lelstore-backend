@@ -32,11 +32,56 @@ from core.product_cache import invalidate_product
 from core.products import product_service
 from db.session import get_db
 from schemas.admin_listing import ListingModerationRequest
+from schemas.automotive import CarResponse
+from schemas.products import ProductResponse
+from schemas.property import PropertyResponse
 
 router = APIRouter(tags=["Admin Listings"])
 admin_logger = get_logger("routers.admin_listings")
 
 ASSET_TYPES = {"product", "car", "property"}
+
+
+@router.get("/products")
+def list_all_products(
+    admin=Depends(role_required(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Return every product listing across all sellers and lifecycle states."""
+    products = db.query(Product).order_by(Product.created_at.desc()).all()
+    return {
+        "success": True,
+        "message": "Products fetched successfully",
+        "data": [ProductResponse.with_discount(p).model_dump(mode="json") for p in products],
+    }
+
+
+@router.get("/cars")
+def list_all_cars(
+    admin=Depends(role_required(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Return every car listing across all sellers and lifecycle states."""
+    cars = db.query(Car).order_by(Car.created_at.desc()).all()
+    return {
+        "success": True,
+        "message": "Cars fetched successfully",
+        "data": [CarResponse.model_validate(c).model_dump(mode="json") for c in cars],
+    }
+
+
+@router.get("/properties")
+def list_all_properties(
+    admin=Depends(role_required(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Return every property listing across all sellers and lifecycle states."""
+    properties = db.query(Property).order_by(Property.created_at.desc()).all()
+    return {
+        "success": True,
+        "message": "Properties fetched successfully",
+        "data": [PropertyResponse.model_validate(p).model_dump(mode="json") for p in properties],
+    }
 
 
 def _require_reason(action: str, reason: str | None) -> str:

@@ -493,6 +493,49 @@ def test_admin_can_disable_property_without_deleting_history(client, db):
     assert db.query(Property).count() == 1
 
 
+def test_admin_lists_all_listing_types_across_lifecycle_states(client, db):
+    admin = _admin_token(db)
+    token, seller_id = _register(client, db, "retailer")
+    _activate(db, seller_id)
+    category = _category(db)
+
+    product = client.post(
+        "/seller/products",
+        headers=_auth(token),
+        json=_product_payload(category.id, name="Admin List Phone"),
+    ).json()["data"]
+    disabled = _moderate(client, admin, "product", product["id"], "disable", "Check")
+    assert disabled.status_code == 200
+
+    car_token, car_seller_id = _register(client, db, "car_dealer", business_name="Ada Cars")
+    _activate(db, car_seller_id)
+    car = client.post(
+        "/seller/cars", headers=_auth(car_token), json=_car_payload(vin="VIN-LIST-1")
+    ).json()["data"]
+
+    prop_token, prop_seller_id = _register(client, db, "real_agent", business_name="Ada Homes")
+    _activate(db, prop_seller_id)
+    prop = client.post(
+        "/seller/properties", headers=_auth(prop_token), json=_property_payload("List Duplex")
+    ).json()["data"]
+
+    products = client.get("/admin/listings/products", headers=_auth(admin))
+    assert products.status_code == 200, products.text
+    listed_product = next(p for p in products.json()["data"] if p["id"] == product["id"])
+    assert listed_product["lifecycle_status"] == "paused"
+
+    cars = client.get("/admin/listings/cars", headers=_auth(admin))
+    assert cars.status_code == 200, cars.text
+    assert any(c["id"] == car["id"] for c in cars.json()["data"])
+
+    properties = client.get("/admin/listings/properties", headers=_auth(admin))
+    assert properties.status_code == 200, properties.text
+    assert any(p["id"] == prop["id"] for p in properties.json()["data"])
+
+    for path in ("products", "cars", "properties"):
+        assert client.get(f"/admin/listings/{path}", headers=_auth(token)).status_code == 403
+
+
 def test_non_admin_cannot_moderate_listings(client, db):
     token, seller_id = _register(client, db, "retailer")
     _activate(db, seller_id)

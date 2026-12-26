@@ -84,8 +84,11 @@ class PropertyService:
     def get_property(self, db: Session, property_id: UUID) -> Optional[Property]:
         return db.query(Property).filter(Property.id == property_id).first()
 
-    def update_property(self, db: Session, property_id: UUID, seller_id: UUID, update_data: PropertyUpdate) -> Property:
-        prop = db.query(Property).filter(Property.id == property_id, Property.seller_id == seller_id).first()
+    def update_property(self, db: Session, property_id: UUID, seller_id: Optional[UUID], update_data: PropertyUpdate) -> Property:
+        query = db.query(Property).filter(Property.id == property_id)
+        if seller_id is not None:
+            query = query.filter(Property.seller_id == seller_id)
+        prop = query.first()
         if not prop:
             raise HTTPException(status_code=404, detail="Property not found or unauthorized")
         

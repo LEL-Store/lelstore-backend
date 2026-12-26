@@ -11,8 +11,11 @@ from core.notifications_service import create_notification
 from decimal import Decimal
 
 class AutomotiveService:
-    def delete_car_unit(self, db: Session, unit_id: UUID, seller_id: UUID) -> bool:
-        unit = db.query(CarUnit).join(Car).filter(CarUnit.id == unit_id, Car.seller_id == seller_id).first()
+    def delete_car_unit(self, db: Session, unit_id: UUID, seller_id: Optional[UUID] = None) -> bool:
+        query = db.query(CarUnit).join(Car).filter(CarUnit.id == unit_id)
+        if seller_id is not None:
+            query = query.filter(Car.seller_id == seller_id)
+        unit = query.first()
         if not unit:
             raise HTTPException(status_code=404, detail="Car unit not found or unauthorized")
         
@@ -20,8 +23,11 @@ class AutomotiveService:
         db.commit()
         return True
 
-    def delete_car(self, db: Session, car_id: UUID, seller_id: UUID) -> bool:
-        car = db.query(Car).filter(Car.id == car_id, Car.seller_id == seller_id).first()
+    def delete_car(self, db: Session, car_id: UUID, seller_id: Optional[UUID] = None) -> bool:
+        query = db.query(Car).filter(Car.id == car_id)
+        if seller_id is not None:
+            query = query.filter(Car.seller_id == seller_id)
+        car = query.first()
         if not car:
             raise HTTPException(status_code=404, detail="Car listing not found or unauthorized")
         
@@ -29,8 +35,11 @@ class AutomotiveService:
         db.commit()
         return True
 
-    def update_car_unit(self, db: Session, unit_id: UUID, seller_id: UUID, update_data: CarUnitUpdate) -> CarUnit:
-        unit = db.query(CarUnit).join(Car).filter(CarUnit.id == unit_id, Car.seller_id == seller_id).first()
+    def update_car_unit(self, db: Session, unit_id: UUID, seller_id: Optional[UUID], update_data: CarUnitUpdate) -> CarUnit:
+        query = db.query(CarUnit).join(Car).filter(CarUnit.id == unit_id)
+        if seller_id is not None:
+            query = query.filter(Car.seller_id == seller_id)
+        unit = query.first()
         if not unit:
             raise HTTPException(status_code=404, detail="Car unit not found or unauthorized")
         
@@ -131,8 +140,11 @@ class AutomotiveService:
 
         return query.order_by(Car.created_at.desc()).all()
 
-    def update_car(self, db: Session, car_id: UUID, seller_id: UUID, update_data: CarUpdate) -> Car:
-        car = db.query(Car).filter(Car.id == car_id, Car.seller_id == seller_id).first()
+    def update_car(self, db: Session, car_id: UUID, seller_id: Optional[UUID], update_data: CarUpdate) -> Car:
+        query = db.query(Car).filter(Car.id == car_id)
+        if seller_id is not None:
+            query = query.filter(Car.seller_id == seller_id)
+        car = query.first()
         if not car:
             raise HTTPException(status_code=404, detail="Car not found or unauthorized")
         
@@ -159,8 +171,11 @@ class AutomotiveService:
         db.refresh(car)
         return car
 
-    def add_units_to_listing(self, db: Session, car_id: UUID, seller_id: UUID, units_data: List[CarUnitCreate]) -> List[CarUnit]:
-        car = db.query(Car).filter(Car.id == car_id, Car.seller_id == seller_id).first()
+    def add_units_to_listing(self, db: Session, car_id: UUID, seller_id: Optional[UUID], units_data: List[CarUnitCreate]) -> List[CarUnit]:
+        query = db.query(Car).filter(Car.id == car_id)
+        if seller_id is not None:
+            query = query.filter(Car.seller_id == seller_id)
+        car = query.first()
         if not car:
             raise HTTPException(status_code=404, detail="Car listing not found or unauthorized")
 
