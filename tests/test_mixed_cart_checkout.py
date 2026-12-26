@@ -281,6 +281,24 @@ def test_seller_without_coverage_rejects_checkout(client, db):
     assert Decimal(str(order.delivery_fee or 0)) == Decimal("0.00")
 
 
+def test_checkout_summary_flags_seller_items_for_pickup_guard(client, db):
+    main, category = _setup(db)
+    token, profile = _customer(db)
+
+    _add_to_cart(client, token, _product(db, main, category, "1000.00"))
+    main_only = client.get("/checkout/summary", headers=_auth(token))
+    assert main_only.status_code == 200, main_only.text
+    assert main_only.json()["data"]["summary"]["has_seller_items"] is False
+
+    seller = _seller(db, "Ada Gadgets")
+    _cover(db, seller, "500.00")
+    _add_to_cart(client, token, _product(db, seller, category, "2000.00"))
+
+    mixed = client.get("/checkout/summary", headers=_auth(token))
+    assert mixed.status_code == 200, mixed.text
+    assert mixed.json()["data"]["summary"]["has_seller_items"] is True
+
+
 def test_pickup_rejects_independent_seller_items(client, db):
     main, category = _setup(db)
     token, profile = _customer(db)

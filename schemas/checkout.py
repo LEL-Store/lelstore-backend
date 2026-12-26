@@ -18,6 +18,10 @@ class CheckoutSummary(BaseModel):
     tax: Decimal
     total: Decimal
     items_count: int
+    # True when the cart contains any independent-seller line. Pickup is only
+    # offered for main LEL Store items, so the client uses this to disable it
+    # before the backend has to reject the order.
+    has_seller_items: bool = False
 
 
 class CheckoutResponse(BaseModel):

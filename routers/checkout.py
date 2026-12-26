@@ -21,6 +21,7 @@ from schemas.order import OrderResponse, FulfillmentGroupResponse
 from core.notifications_service import create_notification
 from core.system_settings_service import system_settings_service
 from core.fulfillment_service import fulfillment_service
+from core.store_service import get_main_store
 
 router = APIRouter()
 
@@ -57,6 +58,11 @@ async def get_checkout_summary(
     total = subtotal + shipping_fee + delivery_fee + tax
 
     items_count = len(pending_order.order_items)
+    main_store = get_main_store(db)
+    has_seller_items = any(
+        item.product is not None and item.product.seller_id != main_store.id
+        for item in (pending_order.order_items or [])
+    )
 
     summary = CheckoutSummary(
         subtotal=subtotal,
@@ -64,7 +70,8 @@ async def get_checkout_summary(
         delivery_fee=delivery_fee,
         tax=tax,
         total=total,
-        items_count=items_count
+        items_count=items_count,
+        has_seller_items=has_seller_items,
     )
 
     return CheckoutResponse(
