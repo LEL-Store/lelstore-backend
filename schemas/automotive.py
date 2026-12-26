@@ -1,35 +1,51 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
 from uuid import UUID
-from datetime import datetime
+from datetime import datetime, date
 from decimal import Decimal
 from schemas.media import AssetImageResponse, AssetImageCreate
 
+
+def _validate_car_year(value: int) -> int:
+    if value is not None and value > date.today().year + 1:
+        raise ValueError("year cannot be more than one year in the future")
+    return value
+
+
 class CarBase(BaseModel):
-    brand: str
-    model: str
-    year: int
-    price: Decimal
-    min_deposit_percentage: Optional[Decimal] = 10.0
+    brand: str = Field(..., min_length=1, max_length=100)
+    model: str = Field(..., min_length=1, max_length=100)
+    year: int = Field(..., ge=1900)
+    price: Decimal = Field(..., gt=0)
+    min_deposit_percentage: Optional[Decimal] = Field(default=Decimal("10.0"), ge=0, le=100)
     monthly_allowed: Optional[bool] = True
 
+    @field_validator("year")
+    @classmethod
+    def validate_year(cls, value: int) -> int:
+        return _validate_car_year(value)
+
+
 class CarUnitBase(BaseModel):
-    vin: str
-    mileage: int
-    color: Optional[str] = None
+    vin: str = Field(..., min_length=1, max_length=100)
+    mileage: int = Field(..., ge=0)
+    color: Optional[str] = Field(default=None, max_length=50)
     status: str = "available"
 
     class Config:
         from_attributes = True
 
+
 class CarUnitCreate(CarUnitBase):
     pass
 
+
 class CarUnitUpdate(BaseModel):
-    vin: Optional[str] = None
-    mileage: Optional[int] = None
-    color: Optional[str] = None
+    vin: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    mileage: Optional[int] = Field(default=None, ge=0)
+    color: Optional[str] = Field(default=None, max_length=50)
     status: Optional[str] = None
+
 
 class CarUnitResponse(CarUnitBase):
     id: UUID
@@ -42,19 +58,26 @@ class CarUnitResponse(CarUnitBase):
 
 
 class CarCreate(CarBase):
-    units: List[CarUnitCreate] # Initial stock units
+    units: List[CarUnitCreate]  # Initial stock units
     images: Optional[List[AssetImageCreate]] = None
     save_as_draft: Optional[bool] = None
 
+
 class CarUpdate(BaseModel):
-    brand: Optional[str] = None
-    model: Optional[str] = None
-    year: Optional[int] = None
-    price: Optional[Decimal] = None
-    min_deposit_percentage: Optional[Decimal] = None
+    brand: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    model: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    year: Optional[int] = Field(default=None, ge=1900)
+    price: Optional[Decimal] = Field(default=None, gt=0)
+    min_deposit_percentage: Optional[Decimal] = Field(default=None, ge=0, le=100)
     monthly_allowed: Optional[bool] = None
     status: Optional[str] = None
     images: Optional[List[AssetImageCreate]] = None
+
+    @field_validator("year")
+    @classmethod
+    def validate_year(cls, value: Optional[int]) -> Optional[int]:
+        return _validate_car_year(value) if value is not None else value
+
 
 class CarResponse(CarBase):
     id: UUID

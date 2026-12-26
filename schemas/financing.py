@@ -31,15 +31,15 @@ class FinancingDocumentRequirementOut(BaseModel):
 
 
 class FinancingDocumentRequirementCreate(BaseModel):
-    name: str
-    description: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=2000)
     is_required: bool = True
     display_order: int = 0
 
 
 class FinancingDocumentRequirementUpdate(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=2000)
     is_required: Optional[bool] = None
     display_order: Optional[int] = None
 

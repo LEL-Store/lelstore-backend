@@ -124,7 +124,7 @@ async def create_my_product(
             detail="You already have a product with this name",
         )
 
-    lifecycle = "draft" if payload.save_as_draft else "pending_review"
+    lifecycle = "draft" if payload.save_as_draft else "published"
     try:
         product = product_service.add_product(
             db=db,
@@ -378,7 +378,7 @@ def create_my_car(
     seller=Depends(_car_dealer_write),
     db: Session = Depends(get_db),
 ):
-    lifecycle = "draft" if body.save_as_draft else "pending_review"
+    lifecycle = "draft" if body.save_as_draft else "published"
     car = automotive_service.create_car(
         db, seller.id, body, lifecycle_status=lifecycle
     )
@@ -482,7 +482,7 @@ def create_my_property(
     seller=Depends(_real_agent_write),
     db: Session = Depends(get_db),
 ):
-    lifecycle = "draft" if body.save_as_draft else "pending_review"
+    lifecycle = "draft" if body.save_as_draft else "published"
     prop = property_service.create_property(
         db, seller.id, body, lifecycle_status=lifecycle
     )

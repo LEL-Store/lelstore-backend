@@ -543,8 +543,8 @@ def test_seller_listing_lifecycle_and_attributes(client, db):
     created = client.post("/seller/products", headers=_auth(token), json=payload)
     assert created.status_code == 201, created.text
     product = created.json()["data"]
-    assert product["lifecycle_status"] == "pending_review"
-    assert product["status"] == "inactive"
+    assert product["lifecycle_status"] == "published"
+    assert product["status"] == "active"
     assert product["brand"] == "Samsung"
     assert product["condition"] == "New"
     assert product["colour"] == "Black"
@@ -552,10 +552,11 @@ def test_seller_listing_lifecycle_and_attributes(client, db):
     assert product["warranty"] == "1 year"
     assert product["key_attributes"] == ["5G", "Dual SIM"]
 
-    # Pending review listings are not on the storefront yet.
-    assert client.get("/products/").json()["data"] == []
+    # Active sellers publish instantly, so the listing is live on the storefront.
+    listed_ids = [p["id"] for p in client.get("/products/").json()["data"]]
+    assert product["id"] in listed_ids
 
-    # Seller can edit while under review and the attributes persist.
+    # Seller can edit while live and the attributes persist.
     updated = client.put(
         f"/seller/products/{product['id']}",
         headers=_auth(token),
@@ -564,19 +565,6 @@ def test_seller_listing_lifecycle_and_attributes(client, db):
     assert updated.status_code == 200, updated.text
     assert updated.json()["data"]["colour"] == "Blue"
     assert updated.json()["data"]["key_attributes"] == ["Wi-Fi 6", "USB-C"]
-
-    # Pause is only valid once published; approve takes it live.
-    assert client.patch(
-        f"/seller/products/{product['id']}/lifecycle",
-        headers=_auth(token),
-        json={"action": "pause"},
-    ).status_code == 400
-    approved = _moderate(client, admin, "product", product["id"], "approve")
-    assert approved.status_code == 200, approved.text
-    assert approved.json()["data"]["status"] == "active"
-    assert approved.json()["data"]["lifecycle_status"] == "published"
-    listed_ids = [p["id"] for p in client.get("/products/").json()["data"]]
-    assert product["id"] in listed_ids
 
     paused = client.patch(
         f"/seller/products/{product['id']}/lifecycle",
@@ -610,7 +598,7 @@ def test_seller_listing_lifecycle_and_attributes(client, db):
         client, admin, "product", product["id"], "reject"
     ).status_code == 400
 
-    # A rejected listing can be edited and resubmitted, then approved.
+    # A rejected listing can be edited and resubmitted, which publishes it.
     edited = client.put(
         f"/seller/products/{product['id']}",
         headers=_auth(token),
@@ -623,11 +611,9 @@ def test_seller_listing_lifecycle_and_attributes(client, db):
         json={"action": "submit"},
     )
     assert resubmitted.status_code == 200, resubmitted.text
-    assert resubmitted.json()["data"]["lifecycle_status"] == "pending_review"
+    assert resubmitted.json()["data"]["lifecycle_status"] == "published"
     assert resubmitted.json()["data"]["lifecycle_reason"] is None
-    assert _moderate(
-        client, admin, "product", product["id"], "approve"
-    ).json()["data"]["lifecycle_status"] == "published"
+    assert product["id"] in [p["id"] for p in client.get("/products/").json()["data"]]
 
 
 def test_draft_listing_save_submit_and_views(client, db):
@@ -657,7 +643,7 @@ def test_draft_listing_save_submit_and_views(client, db):
         json={"action": "submit"},
     )
     assert submitted.status_code == 200, submitted.text
-    assert submitted.json()["data"]["lifecycle_status"] == "pending_review"
+    assert submitted.json()["data"]["lifecycle_status"] == "published"
     assert client.patch(
         f"/seller/products/{product['id']}/lifecycle",
         headers=_auth(token),
@@ -674,7 +660,7 @@ def test_draft_listing_save_submit_and_views(client, db):
     assert seller_view["views_count"] == 2
 
 
-def test_car_and_property_creation_go_through_review(client, db):
+def test_car_and_property_publish_instantly(client, db):
     admin = _admin_token(db)
     dealer_token, dealer_id = _register(client, db, "car_dealer")
     agent_token, agent_id = _register(client, db, "real_agent", business_name="Ada Homes")
@@ -684,9 +670,8 @@ def test_car_and_property_creation_go_through_review(client, db):
     car = client.post(
         "/seller/cars", headers=_auth(dealer_token), json=_car_payload("VINSTEP6001")
     ).json()["data"]
-    assert car["lifecycle_status"] == "pending_review"
-    assert car["status"] == "out_of_stock"
-    assert _moderate(client, admin, "car", car["id"], "approve").json()["data"]["status"] == "available"
+    assert car["lifecycle_status"] == "published"
+    assert car["status"] == "available"
     paused = client.patch(
         f"/seller/cars/{car['id']}/lifecycle",
         headers=_auth(dealer_token),
@@ -698,11 +683,18 @@ def test_car_and_property_creation_go_through_review(client, db):
     prop = client.post(
         "/seller/properties", headers=_auth(agent_token), json=_property_payload("Step 6 Villa")
     ).json()["data"]
-    assert prop["lifecycle_status"] == "pending_review"
-    assert prop["status"] == "disabled"
-    assert _moderate(client, admin, "property", prop["id"], "approve").json()["data"]["status"] == "available"
+    assert prop["lifecycle_status"] == "published"
+    assert prop["status"] == "available"
     rejected = _moderate(
         client, admin, "property", prop["id"], "reject", "Wrong documents"
     )
     assert rejected.json()["data"]["lifecycle_status"] == "rejected"
     assert rejected.json()["data"]["status"] == "disabled"
+    resubmitted = client.patch(
+        f"/seller/properties/{prop['id']}/lifecycle",
+        headers=_auth(agent_token),
+        json={"action": "submit"},
+    )
+    assert resubmitted.status_code == 200, resubmitted.text
+    assert resubmitted.json()["data"]["lifecycle_status"] == "published"
+    assert resubmitted.json()["data"]["status"] == "available"

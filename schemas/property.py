@@ -1,9 +1,12 @@
 from pydantic import BaseModel, Field, field_serializer
-from typing import Optional, List
+from typing import Literal, Optional, List
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
 from schemas.media import AssetImageResponse, AssetImageCreate
+
+ListingType = Literal["sale", "rental", "professional"]
+
 
 class PropertyUnitResponse(BaseModel):
     id: UUID
@@ -17,17 +20,18 @@ class PropertyUnitResponse(BaseModel):
     class Config:
         from_attributes = True
 
+
 class PropertyBase(BaseModel):
-    title: str
-    description: Optional[str] = None
-    price: Decimal
+    title: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=5000)
+    price: Decimal = Field(..., gt=0)
     monthly_allowed: Optional[bool] = True
-    location: str
-    listing_type: str = "sale"
-    buildings_count: Optional[int] = 1
-    bedrooms: Optional[int] = None
-    bathrooms: Optional[Decimal] = None
-    square_feet: Optional[int] = None
+    location: str = Field(..., min_length=1, max_length=255)
+    listing_type: ListingType = "sale"
+    buildings_count: Optional[int] = Field(default=1, ge=1)
+    bedrooms: Optional[int] = Field(default=None, ge=0)
+    bathrooms: Optional[Decimal] = Field(default=None, ge=0, le=99.9, decimal_places=1)
+    square_feet: Optional[int] = Field(default=None, ge=0)
     amenities: Optional[List[str]] = None
     latitude: Optional[Decimal] = None
     longitude: Optional[Decimal] = None
@@ -51,30 +55,34 @@ class PropertyResponse(PropertyBase):
     class Config:
         from_attributes = True
 
+
 class PropertyUnitCreate(BaseModel):
     unit_name: Optional[str] = None
     unit_number: Optional[str] = None
+
 
 class PropertyCreate(PropertyBase):
     images: Optional[List[AssetImageCreate]] = None
     units: Optional[List[PropertyUnitCreate]] = None
     save_as_draft: Optional[bool] = None
 
+
 class PropertyUpdate(BaseModel):
-    title: Optional[str] = None
-    description: Optional[str] = None
-    price: Optional[Decimal] = None
+    title: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=5000)
+    price: Optional[Decimal] = Field(default=None, gt=0)
     monthly_allowed: Optional[bool] = None
-    location: Optional[str] = None
-    listing_type: Optional[str] = None
+    location: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    listing_type: Optional[ListingType] = None
     status: Optional[str] = None
-    bedrooms: Optional[int] = None
-    bathrooms: Optional[Decimal] = None
-    square_feet: Optional[int] = None
+    bedrooms: Optional[int] = Field(default=None, ge=0)
+    bathrooms: Optional[Decimal] = Field(default=None, ge=0, le=99.9, decimal_places=1)
+    square_feet: Optional[int] = Field(default=None, ge=0)
     amenities: Optional[List[str]] = None
     latitude: Optional[Decimal] = None
     longitude: Optional[Decimal] = None
     images: Optional[List[AssetImageCreate]] = None
+
 
 class PropertyAgreementResponse(BaseModel):
     id: UUID
@@ -96,6 +104,7 @@ class PropertyAgreementResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
 
 class PropertyPublish(BaseModel):
     new_price: Decimal
