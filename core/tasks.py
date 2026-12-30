@@ -560,7 +560,7 @@ def send_notification_email(self, to_email: str, subject: str, html_body: str, t
 
 
 @celery_app.task(bind=True, name='core.tasks.send_notification')
-def send_notification(self, user_id: str, notification_type: str, title: str, message: str, data: dict = None, priority: str = "medium", channels: list = None, skip_email: bool = False):
+def send_notification(self, user_id: str, notification_type: str, title: str, message: str, data: dict = None, priority: str = "medium", channels: list = None, skip_email: bool = False, preference_group: str = None, critical: bool = False):
     """
     Generic Celery task to send notifications
     
@@ -602,7 +602,9 @@ def send_notification(self, user_id: str, notification_type: str, title: str, me
                 "channels": final_channels,
                 "data": data,
                 "skip_email": skip_email,
-                "to_email": user_email  # Include user's email for email sending
+                "to_email": user_email,  # Include user's email for email sending
+                "preference_group": preference_group,
+                "critical": critical,
             }
             
             # Send notification
@@ -1054,3 +1056,77 @@ def release_stale_carts():
         return count
     finally:
         db.close()
+
+
+@celery_app.task(name='core.tasks.release_seller_settlements')
+def release_seller_settlements():
+    """Hourly: make seller earnings available once their hold has ended
+    (or hold them while a dispute on the order is open)."""
+    from core.seller_ledger import settlement_service
+
+    db = next(get_db())
+    try:
+        counts = settlement_service.release_due(db)
+        db.commit()
+        logger.info(f"release_seller_settlements: {counts}")
+        return counts
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@celery_app.task(name='core.tasks.process_dispute_deadlines')
+def process_dispute_deadlines():
+    """Every 15 minutes: remind sellers a day before their dispute deadline
+    and send unanswered disputes to LEL review when it passes."""
+    from core.seller_dispute_service import seller_dispute_service
+
+    db = next(get_db())
+    try:
+        counts = seller_dispute_service.process_deadlines(db)
+        logger.info(f"process_dispute_deadlines: {counts}")
+        return counts
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _run_with_session(fn, *args):
+    db = next(get_db())
+    try:
+        result = fn(db, *args)
+        logger.info(f"{fn.__name__}: {result}")
+        return result
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@celery_app.task(name='core.tasks.notify_commission_change')
+def notify_commission_change(rule_id: str):
+    """Phase 12: tell every independent seller about a new commission rule."""
+    from core.seller_notifications import commission_changed
+
+    return _run_with_session(commission_changed, rule_id)
+
+
+@celery_app.task(name='core.tasks.send_money_available_summaries')
+def send_money_available_summaries():
+    """Phase 12, daily: one "money available" summary per seller."""
+    from core.seller_notifications import money_available_summaries
+
+    return _run_with_session(money_available_summaries)
+
+
+@celery_app.task(name='core.tasks.check_seller_stock_levels')
+def check_seller_stock_levels():
+    """Phase 12, hourly: low / out-of-stock alerts for sellers' products."""
+    from core.seller_notifications import check_stock_levels
+
+    return _run_with_session(check_stock_levels)

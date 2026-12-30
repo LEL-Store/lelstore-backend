@@ -131,7 +131,7 @@ def build_receipt(db: Session, payment: Payment) -> Dict[str, Any]:
     seller = (
         db.query(StoreProfile).filter(StoreProfile.id == payment.seller_id).first()
         if payment.seller_id
-        else db.query(StoreProfile).first()
+        else db.query(StoreProfile).filter(StoreProfile.is_main_store.is_(True)).first()
     )
 
     order = payment.order
@@ -190,7 +190,7 @@ def get_receipt(db: Session, user: Dict[str, Any], payment_id: UUID) -> Optional
         return None
 
     if user["role"] == "admin":
-        store = db.query(StoreProfile).first()
+        store = db.query(StoreProfile).filter(StoreProfile.is_main_store.is_(True)).first()
         if payment.seller_id and store and payment.seller_id != store.id:
             return None
     elif payment.buyer_id != UUID(str(user["id"])):

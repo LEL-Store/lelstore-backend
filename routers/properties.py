@@ -73,7 +73,7 @@ def update_property(
 ):
     """Update a property listing (Admin only)"""
     system_settings_service.require_verified_email_for_user(db, current_user["id"], "update a property listing")
-    prop = property_service.update_property(db, id, get_store_id(db), data)
+    prop = property_service.update_property(db, id, None, data)
     return {
         "success": True,
         "message": "Property updated successfully",

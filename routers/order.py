@@ -1,20 +1,23 @@
 from fastapi import APIRouter, Depends, status, HTTPException, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from db.session import get_db
 from core.auth import role_required
+from core.model import OrderFulfillmentGroup
 from core.order import order_service
 from core.order_installment_service import order_installment_service
 from core.products import product_service
 from schemas.order import (
     OrderResponse, OrderItemCreate, OrderCreate,
     OrderStatusUpdate, OrderStatusResponse, BulkOrderStatusUpdate, OrderStatus,
-    EstimatedDeliveryUpdate
+    EstimatedDeliveryUpdate, SellerOrdersResponse
 )
 from decimal import Decimal
 from datetime import date
 from uuid import UUID,  uuid4
 from core.logging_config import get_logger, log_error
 from core.system_settings_service import system_settings_service
+from core.fulfillment_service import fulfillment_service
+from core.seller_order_service import seller_order_service
 
 # Get logger for orders routes
 orders_logger = get_logger("routers.orders")
@@ -163,7 +166,10 @@ async def create_order_item(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Product is not available for purchase"
         )
-    
+
+    # Independent sellers must be approved and active to receive orders.
+    fulfillment_service.assert_product_sellable(product)
+
     # Validate stock availability
     if product.stock_quantity < payload.quantity:
         raise HTTPException(
@@ -230,6 +236,40 @@ async def fetch_order_by_id(
         "message": "Order fetched successfully",
         "data": OrderResponse.model_validate(order).model_dump(by_alias=True),
     }
+
+
+@router.get("/{order_id}/seller-orders", response_model=SellerOrdersResponse)
+async def get_order_seller_orders(
+    order_id: UUID,
+    user=Depends(role_required(["customer", "admin"])),
+    db: Session = Depends(get_db)
+):
+    """Customer-safe read of every Seller Order in this order.
+
+    Returns each seller's slice with its items, status, durable events,
+    carrier/tracking, cancellation reason, refund and receipt-confirmation
+    state — so the customer sees exactly what each seller has done, without
+    the misleading single-order rollup.
+    """
+    order = order_service.get_order_by_id(db, order_id)
+    if not order:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found"
+        )
+
+    if user["role"] == "customer" and str(order.buyer_id) != user["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only view your own orders"
+        )
+
+    seller_orders = seller_order_service.customer_seller_orders(db, order_id)
+    return SellerOrdersResponse(
+        success=True,
+        message="Seller Orders retrieved successfully",
+        data=seller_orders,
+    )
 
 
 @router.get("/{order_id}/installment", status_code=status.HTTP_200_OK)
@@ -658,9 +698,8 @@ async def get_order_timeline(
                 detail="You can only view your own orders"
             )
 
-        # Create timeline based on order status and dates
         timeline = []
-        
+
         # Order placed
         timeline.append({
             "status": "Order Placed",
@@ -668,7 +707,71 @@ async def get_order_timeline(
             "completed": True,
             "description": "Your order has been placed successfully"
         })
-        
+
+        groups = (
+            db.query(OrderFulfillmentGroup)
+            .options(
+                joinedload(OrderFulfillmentGroup.seller),
+                joinedload(OrderFulfillmentGroup.events),
+            )
+            .filter(OrderFulfillmentGroup.order_id == order.id)
+            .all()
+        )
+
+        if groups:
+            # Each Seller Order keeps its own durable event trail. Merge them
+            # chronologically so the timeline reflects what actually happened
+            # rather than the derived order-level rollup.
+            labels = {
+                "pending": "Awaiting payment",
+                "processing": "Processing",
+                "paid": "Paid",
+                "shipped": "Shipped",
+                "delivered": "Delivered",
+                "cancelled": "Cancelled",
+            }
+            events = []
+            for group in groups:
+                seller_name = (
+                    group.seller.business_name if group.seller else "Seller"
+                )
+                is_main = bool(group.seller and group.seller.is_main_store)
+                owner = "LEL Store" if is_main else seller_name
+                for event in group.events or []:
+                    description = event.note or (
+                        f"{owner} marked this Seller Order "
+                        f"{labels.get(event.status, event.status)}"
+                    )
+                    if owner.lower() not in description.lower():
+                        description = f"{owner}: {description}"
+                    events.append((event.created_at, {
+                        "status": labels.get(event.status, event.status.title()),
+                        "date": (
+                            event.created_at.isoformat()
+                            if event.created_at
+                            else None
+                        ),
+                        "completed": event.status not in ("pending", "cancelled"),
+                        "description": description,
+                        "seller_name": owner,
+                        "seller_order_id": str(group.id),
+                        "group_status": event.status,
+                    }))
+            events.sort(key=lambda pair: pair[0])
+            timeline.extend(entry for _, entry in events)
+            return {
+                "success": True,
+                "message": "Order timeline retrieved successfully",
+                "data": {
+                    "order_id": order.id,
+                    "current_status": order.status,
+                    "timeline": timeline,
+                    "seller_orders_based": True,
+                },
+            }
+
+        # Legacy orders without fulfilment groups keep the single-order
+        # timeline built from the order's own status.
         # Processing
         if order.status in ["processing", "shipped", "delivered"]:
             timeline.append({

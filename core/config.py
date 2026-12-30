@@ -108,10 +108,24 @@ class Settings(BaseSettings):
     # Carts reserve stock as items are added; a cart idle this many days is
     # emptied and its stock released by the daily `release_stale_carts` task.
     STALE_CART_DAYS: int = 7
+    # Seller payouts call Flutterwave Transfers only when this is true (and
+    # keys are set). Keep false in development and tests: no real payouts.
+    PAYOUT_TRANSFERS_ENABLED: bool = False
 
     # Security email — set to False to stop sending a "New Sign-In" email on
     # every login (useful when users authenticate frequently from mobile).
     SEND_LOGIN_EMAIL: bool = True
+
+    # Seller KYC document storage. Files are private: there is no static mount,
+    # and downloads go through authenticated endpoints only. A relative path is
+    # resolved against the backend project root.
+    KYC_STORAGE_DIR: str = "private/kyc"
+    KYC_MAX_FILE_MB: int = 10
+
+    # Dispute and customer-report evidence (phase 10). Private, like KYC.
+    CASE_STORAGE_DIR: str = "private/cases"
+    CASE_MAX_FILE_MB: int = 5
+    CASE_MAX_FILES_PER_PARTY: int = 5
 
     # Logging Configuration
     LOG_LEVEL: str = "INFO"

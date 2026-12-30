@@ -1,7 +1,9 @@
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import List, Optional
 from uuid import UUID
 from decimal import Decimal
+
+from schemas.order import FulfillmentGroupResponse
 
 
 class CheckoutRequest(BaseModel):
@@ -16,6 +18,10 @@ class CheckoutSummary(BaseModel):
     tax: Decimal
     total: Decimal
     items_count: int
+    # True when the cart contains any independent-seller line. Pickup is only
+    # offered for main LEL Store items, so the client uses this to disable it
+    # before the backend has to reject the order.
+    has_seller_items: bool = False
 
 
 class CheckoutResponse(BaseModel):
@@ -37,6 +43,7 @@ class OrderConfirmation(BaseModel):
     delivery_type: Optional[str] = None
     pickup_location: Optional[str] = None
     pickup_address: Optional[str] = None
+    fulfillment_groups: List[FulfillmentGroupResponse] = []
 
 
 class OrderConfirmationResponse(BaseModel):

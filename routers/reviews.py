@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, or_
 from typing import List, Optional
 from uuid import UUID
 
@@ -307,13 +307,20 @@ async def create_review(
         if not product:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
 
+        # A multi-seller order rolls up to partially_delivered when one
+        # seller's group arrives. Review eligibility follows the item/group
+        # that was actually delivered, with the legacy order-level status as
+        # a fallback for ungrouped orders.
         has_purchased = (
             db.query(OrderItem)
             .join(Order)
             .filter(
                 Order.buyer_id == user["id"],
                 OrderItem.product_id == review_data.product_id,
-                Order.status.in_(["delivered"])  # Only delivered orders
+                or_(
+                    OrderItem.status == "delivered",
+                    Order.status == "delivered",
+                ),
             )
             .first()
         )

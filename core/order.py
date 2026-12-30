@@ -1,4 +1,4 @@
-from core.model import Order, OrderItem, Profile, User
+from core.model import Order, OrderItem, Profile, User, OrderFulfillmentGroup
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import UUID, func
 from typing import List, Optional, Tuple, Dict
@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 # Import notification utilities
 from core.notification_utils import send_order_notification
 from core.order_installment_service import order_installment_service
+from core.fulfillment_service import fulfillment_service
 from core.payment_validation import money, order_items_subtotal
 
 
@@ -34,6 +35,30 @@ def current_unit_price(product) -> Decimal:
     )
 
 
+def _queue_order_status_email(
+    _db: Session,
+    kind: str,
+    user_email: str,
+    user_name: str,
+    order_id: str,
+    items_summary: str,
+    order_total: str,
+    tracking_note: str = "",
+) -> None:
+    """Send the dedicated shipped/delivered email after the order commits."""
+    try:
+        if kind == "shipped":
+            send_order_shipped_email.delay(
+                user_email, user_name, order_id, items_summary, order_total, tracking_note
+            )
+        else:
+            send_order_delivered_email.delay(
+                user_email, user_name, order_id, items_summary, order_total
+            )
+    except Exception as e:
+        logger.error(f"Failed to queue order {kind} email for order {order_id}: {e}")
+
+
 def mark_order_paid(db: Session, order: Order) -> None:
     """The single place an order becomes "paid".
 
@@ -45,7 +70,22 @@ def mark_order_paid(db: Session, order: Order) -> None:
         OrderItem.order_id == order.id,
         OrderItem.status.in_(("pending", "processing")),
     ).update({"status": "paid"}, synchronize_session=False)
+    # Multi-vendor: every seller's fulfilment group becomes paid as well.
+    fulfillment_service.sync_group_status(db, order.id, "paid")
     db.flush()
+    # Phase 8: record the commission in force now for each independent
+    # seller group. Idempotent, and part of the same transaction as the
+    # status change, so a paid order never exists without its snapshot.
+    from core.commission_service import commission_service
+
+    commission_service.snapshot_paid_order(db, order)
+    # Phase 9: the seller's earnings start as pending in their ledger.
+    from core.seller_ledger import settlement_service
+
+    settlement_service.open_for_order(db, order)
+    from core.seller_notifications import defer, new_paid_order
+
+    defer(db, new_paid_order, order.id)
 
 
 class OrderService:
@@ -65,6 +105,9 @@ class OrderService:
         return query.options(
             joinedload(Order.buyer),
             joinedload(Order.order_items).joinedload(OrderItem.product),
+            joinedload(Order.fulfillment_groups).joinedload(
+                OrderFulfillmentGroup.seller
+            ),
             joinedload(Order.delivery_addr),
             joinedload(Order.payments),
         )
@@ -393,7 +436,7 @@ class OrderService:
 
                 # Recalculate order total (preserve delivery_fee)
                 db.refresh(order)
-                self._recompute_order_total(order)
+                fulfillment_service.reconcile_after_item_change(db, order)
                 db.commit()  # Commit the changes to persist the total_amount update
                 db.refresh(order)
                 return order
@@ -454,9 +497,10 @@ class OrderService:
                 # Update quantity
                 order_item.quantity = quantity
 
-                # Recalculate order total using loaded relationship (preserve delivery_fee)
+                # Recalculate totals; this also refreshes the item's group
+                # subtotal and drops any group that became empty.
                 order = order_item.order
-                self._recompute_order_total(order)
+                fulfillment_service.reconcile_after_item_change(db, order)
 
                 db.commit()  # Commit the changes to persist the total_amount update
                 db.refresh(order)  # refresh with latest DB state
@@ -537,8 +581,8 @@ class OrderService:
                     db.delete(order)
                     return "ORDER_DELETED"
 
-                # Otherwise recalc total with proper decimal handling (preserve delivery_fee)
-                self._recompute_order_total(order)
+                # Otherwise recalc items + remaining group delivery fees
+                fulfillment_service.reconcile_after_item_change(db, order)
 
                 db.commit()  # Commit the changes to persist the total_amount update
                 db.refresh(order)
@@ -635,6 +679,10 @@ class OrderService:
 
             db.flush()
 
+            # Keep the per-seller fulfilment groups aligned with the new
+            # concrete status. Order-level partial states are ignored here.
+            fulfillment_service.sync_group_status(db, order_id, new_status)
+
             logger.info(f"Updated {items_updated} order items to status {new_status} for order {order_id}")
 
             return {
@@ -675,6 +723,32 @@ class OrderService:
                     )
 
                 current_status = order.status
+
+                # Fulfilment is managed per Seller Order. An Order Status is a
+                # derived rollup of its Seller Orders and is never set directly
+                # (see GLOSSARY.md / ADR 0003). The only order-level writes that
+                # remain are "paid" (payment state) and cancelling a wholly
+                # unpaid order. Legacy orders created before mixed-cart checkout
+                # have no groups and keep the old single-order behaviour.
+                has_groups = bool(order.fulfillment_groups)
+                if has_groups and new_status in ("processing", "shipped", "delivered"):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            "This order has multiple Seller Orders. Accept, ship and "
+                            "deliver each seller's part from its Seller Order."
+                        ),
+                    )
+                if has_groups and new_status == "cancelled":
+                    from core.payment_validation import order_completed_total
+                    if order_completed_total(db, order.id) > 0:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=(
+                                "This order is paid. Cancel the relevant Seller Order(s) "
+                                "instead; refunds are issued per Seller Order."
+                            ),
+                        )
 
                 # An order with an active installment plan and an outstanding
                 # balance cannot be marked paid manually — that only happens
@@ -765,9 +839,11 @@ class OrderService:
                     "notes": notes
                 }
 
-                # Send buyer notifications in a separate step (non-blocking)
+                # Queue buyer notifications for after this transaction commits.
                 try:
-                    self._send_order_status_notification(order_id, order, old_status, new_status, user_id, notes)
+                    self._send_order_status_notification(
+                        db, order_id, order, old_status, new_status, user_id, notes
+                    )
                 except Exception as e:
                     logger.error(f"Failed to send notifications for order {order_id}: {e}")
                     # Don't fail the main operation if notifications fail
@@ -798,7 +874,16 @@ class OrderService:
             db.refresh(order)
             return order
 
-    def _send_order_status_notification(self, order_id: UUID, order: Order, old_status: str, new_status: str, user_id: str, notes: str):
+    def _send_order_status_notification(
+        self,
+        db: Session,
+        order_id: UUID,
+        order: Order,
+        old_status: str,
+        new_status: str,
+        user_id: str,
+        notes: str,
+    ):
         """Notify the buyer when their order status changes."""
         try:
             items_count = len(order.order_items or [])
@@ -835,6 +920,7 @@ class OrderService:
 
         try:
             send_order_notification(
+                db=db,
                 user_id=str(order.buyer_id),
                 order_id=str(order_id),
                 status=new_status,
@@ -876,7 +962,11 @@ class OrderService:
                                     else "Delivery was included in your order total."
                                 )
                             )
-                        send_order_shipped_email.delay(
+                        from core.seller_notifications import defer
+                        defer(
+                            db,
+                            _queue_order_status_email,
+                            "shipped",
                             buyer_user.email,
                             buyer_profile.name or buyer_user.email,
                             str(order_id),
@@ -885,7 +975,11 @@ class OrderService:
                             tracking_note,
                         )
                     else:
-                        send_order_delivered_email.delay(
+                        from core.seller_notifications import defer
+                        defer(
+                            db,
+                            _queue_order_status_email,
+                            "delivered",
                             buyer_user.email,
                             buyer_profile.name or buyer_user.email,
                             str(order_id),
@@ -941,12 +1035,19 @@ class OrderService:
                 detail="Order not found"
             )
 
+        # Orders with Seller Orders derive their status from those groups;
+        # fulfilment transitions are made per Seller Order, not at order level.
+        if order.fulfillment_groups:
+            valid_transitions = []
+        else:
+            valid_transitions = self.get_valid_status_transitions(order.status)
+
         return {
             "order_id": str(order_id),
             "current_status": order.status,
             "created_at": order.created_at.isoformat(),
             "updated_at": order.updated_at.isoformat() if order.updated_at else None,
-            "valid_transitions": self.get_valid_status_transitions(order.status)
+            "valid_transitions": valid_transitions
         }
 
 

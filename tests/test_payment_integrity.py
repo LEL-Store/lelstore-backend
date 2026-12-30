@@ -18,6 +18,7 @@ from core.model import (
     GeneralAgreement,
     Notification,
     Order,
+    OrderFulfillmentGroup,
     OrderItem,
     Payment,
     Product,
@@ -44,9 +45,9 @@ def make_customer(db, email=None):
 
 
 def make_product(db, price="10000.00", stock=10):
-    store = db.query(StoreProfile).first()
+    store = db.query(StoreProfile).filter(StoreProfile.is_main_store.is_(True)).first()
     if store is None:
-        store = StoreProfile(business_name="LEL Store")
+        store = StoreProfile(business_name="LEL Store", is_main_store=True)
         db.add(store)
         db.flush()
     category = db.query(Category).first()
@@ -90,8 +91,14 @@ def make_checked_out_order(db, buyer, product, *, qty=2, fee="1500.00", status="
     )
     db.add(order)
     db.flush()
+    group = OrderFulfillmentGroup(
+        order_id=order.id, seller_id=product.seller_id, subtotal=subtotal,
+        delivery_fee=Decimal(fee), delivery_policy="main_store", status=status,
+    )
+    db.add(group)
+    db.flush()
     db.add(OrderItem(order_id=order.id, product_id=product.id, quantity=qty,
-                     price=product.price, status=status))
+                     price=product.price, status=status, fulfillment_group_id=group.id))
     db.commit()
     db.refresh(order)
     return order
@@ -214,9 +221,31 @@ def test_bank_transfer_rejects_wrong_amount_before_calling_provider(db, monkeypa
     assert db.query(Payment).count() == 0
 
 
+def test_order_payment_requires_the_checkout_split(db):
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    for group in list(order.fulfillment_groups):
+        db.delete(group)
+    db.commit()
+    db.refresh(order)
+    with pytest.raises(HTTPException) as err:
+        validate_order_payment(db, str(buyer.id), order, "21500.00", is_installment=False)
+    assert err.value.status_code == 400
+
+
+def test_order_payment_rejects_split_that_no_longer_adds_up(db):
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    order.fulfillment_groups[0].delivery_fee = Decimal("0.00")
+    db.commit()
+    with pytest.raises(HTTPException) as err:
+        validate_order_payment(db, str(buyer.id), order, "21500.00", is_installment=False)
+    assert err.value.status_code == 409
+
+
 # --------------------------------------------- agreement payment validation
 def make_agreement(db, user, *, total="1000000.00", remaining="600000.00", status="active"):
-    store = db.query(StoreProfile).first() or StoreProfile(business_name="LEL Store")
+    store = db.query(StoreProfile).first() or StoreProfile(business_name="LEL Store", is_main_store=True)
     db.add(store)
     db.flush()
     agreement = GeneralAgreement(
@@ -406,3 +435,80 @@ def test_cart_checkout_and_transfer_flow(client, db, monkeypatch):
         "order_id": order_id, "category": "order", "amount": total, "email": buyer.email,
     })
     assert right.status_code == 200, right.text
+
+    # Local mock Flutterwave verification must complete the pending transfer
+    # using the stored ledger's reference and amount (not the mock's MOCK/0).
+    reference = right.json()["data"]["reference"]
+    verified = client.post("/payments/verify", headers=headers, json={"reference": reference})
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["success"] is True
+
+    payment = db.query(Payment).filter(Payment.reference == reference).one()
+    order = db.query(Order).filter(Order.id == order_id).one()
+    db.refresh(payment)
+    db.refresh(order)
+    assert payment.status == "completed"
+    assert order.status == "paid"
+
+    # A second verify is idempotent.
+    again = client.post("/payments/verify", headers=headers, json={"reference": reference})
+    assert again.status_code == 200, again.text
+
+
+def test_successful_provider_response_with_wrong_ledger_is_rejected(db, monkeypatch):
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    payment = make_payment(db, order, "21500.00")
+
+    def fake_verify(transaction_id):
+        return {
+            "status": "success",
+            "data": {
+                "id": transaction_id,
+                "tx_ref": payment.reference,
+                "amount": 1.00,
+                "currency": "NGN",
+                "status": "successful",
+            },
+        }
+
+    monkeypatch.setattr(payment_service.flw, "verify_transaction", fake_verify)
+
+    result = payment_service.verify_transaction(db, payment.reference)
+
+    assert result["completed"] is False
+    db.refresh(order)
+    db.refresh(payment)
+    assert payment.status == "pending"
+    assert order.status == "processing"
+
+
+def test_verify_route_does_not_report_success_status_on_ledger_mismatch(client, db, monkeypatch):
+    from core.auth import create_access_token
+
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    payment = make_payment(db, order, "21500.00")
+
+    def fake_verify(transaction_id):
+        return {
+            "status": "success",
+            "data": {
+                "id": transaction_id,
+                "tx_ref": payment.reference,
+                "amount": 1.00,
+                "currency": "NGN",
+                "status": "successful",
+            },
+        }
+
+    monkeypatch.setattr(payment_service.flw, "verify_transaction", fake_verify)
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': str(buyer.id), 'role': 'customer'})}"}
+
+    response = client.post("/payments/verify", headers=headers, json={"reference": payment.reference})
+
+    assert response.status_code == 402, response.text
+    body = response.json()
+    detail = body.get("detail") or body.get("message") or ""
+    assert "Payment status: successful" not in detail
+    assert "matched" in detail.lower()

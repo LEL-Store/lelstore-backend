@@ -27,6 +27,15 @@ from routers import (
       image_search as image_search_router,
     referrals as referrals_router,
     admin_referrals as admin_referrals_router,
+    seller as seller_router,
+    seller_listings as seller_listings_router,
+    seller_delivery as seller_delivery_router,
+    seller_orders as seller_orders_router,
+    admin_sellers as admin_sellers_router,
+    admin_listings as admin_listings_router,
+    admin_commission as admin_commission_router,
+    seller_finance as seller_finance_router,
+    admin_finance as admin_finance_router,
 )
 from core.config import settings
 from db.session import engine
@@ -143,6 +152,55 @@ app.include_router(referrals_router.router, prefix="/referrals", tags=["Referral
 app.include_router(
     admin_referrals_router.router, prefix="/admin/referrals", tags=["Admin"]
 )
+app.include_router(seller_router.router, prefix="/seller", tags=["Seller"])
+app.include_router(
+    admin_sellers_router.requirements_router,
+    prefix="/admin/seller-kyc-requirements",
+    tags=["Admin"],
+)
+app.include_router(
+    admin_sellers_router.router, prefix="/admin/sellers", tags=["Admin"]
+)
+app.include_router(
+    seller_listings_router.router, prefix="/seller", tags=["Seller Listings"]
+)
+app.include_router(
+    seller_delivery_router.router, prefix="/seller", tags=["Seller Delivery"]
+)
+app.include_router(
+    seller_orders_router.router, prefix="/seller", tags=["Seller Orders"]
+)
+app.include_router(
+    admin_listings_router.router, prefix="/admin/listings", tags=["Admin Listings"]
+)
+app.include_router(
+    admin_commission_router.router,
+    prefix="/admin/settings/commission",
+    tags=["Admin Commission"],
+)
+app.include_router(
+    admin_commission_router.orders_router, prefix="/admin/orders", tags=["Admin Commission"]
+)
+app.include_router(
+    seller_finance_router.router, prefix="/seller", tags=["Seller Finance"]
+)
+app.include_router(
+    seller_finance_router.customer_router, prefix="/orders", tags=["Orders"]
+)
+app.include_router(admin_finance_router.router, prefix="/admin", tags=["Admin Finance"])
+
+from routers import seller_disputes as seller_disputes_router
+
+app.include_router(seller_disputes_router.customer_orders_router, prefix="/orders", tags=["Disputes"])
+app.include_router(seller_disputes_router.customer_router, prefix="/disputes", tags=["Disputes"])
+app.include_router(seller_disputes_router.seller_router, prefix="/seller", tags=["Seller Disputes"])
+app.include_router(seller_disputes_router.admin_router, prefix="/admin", tags=["Admin Disputes"])
+app.include_router(seller_disputes_router.reports_router, prefix="/reports", tags=["Reports"])
+
+from routers import seller_analytics as seller_analytics_router
+
+app.include_router(seller_analytics_router.router, prefix="/seller", tags=["Seller Analytics"])
+app.include_router(seller_analytics_router.admin_router, prefix="/admin", tags=["Admin Sellers"])
 
 try:
     from routers import whatsapp as whatsapp_router

@@ -5,10 +5,15 @@ from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, Tuple
 from fastapi import HTTPException, status
 
-from core.model import User, Profile
+from core.model import User, Profile, StoreProfile
 from core.auth import hashpassword, verify_password
 from core.password_policy import PasswordPolicy, validate_password_change
-from schemas.auth import UserRole, UserProfileResponse, CustomerProfileResponse
+from schemas.auth import (
+    UserRole,
+    UserProfileResponse,
+    CustomerProfileResponse,
+    SellerProfileResponse,
+)
 from core.notifications_service import create_notification
 from core.system_settings_service import system_settings_service
 
@@ -28,15 +33,34 @@ class AuthService:
         referral_code: Optional[str] = None,
         device_id: Optional[str] = None,
         client_ip: Optional[str] = None,
+        seller_type: Optional[str] = None,
+        seller_profile: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Create a new user with appropriate profile
+
+        Sellers are created with a `StoreProfile` in the same transaction, so a
+        half-registered seller can never exist. The account starts `pending`
+        with `pending` KYC and no submission timestamp; an admin must approve it
+        before it can sell.
 
         Returns user ID
         """
         # Prevent admin creation via public endpoint
         if role == UserRole.ADMIN:
             raise HTTPException(status_code=403, detail="Cannot register as admin")
+
+        if role == UserRole.SELLER:
+            if not seller_type or not seller_profile:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Seller type and business details are required",
+                )
+        elif seller_type or seller_profile:
+            raise HTTPException(
+                status_code=400,
+                detail="Seller details are only allowed for seller accounts",
+            )
 
         # Validate password policy
         PasswordPolicy.validate_password(password)
@@ -55,6 +79,24 @@ class AuthService:
         profile = Profile(id=user.id, name=full_name, phone=phone, bio=bio)
 
         db.add(profile)
+
+        # Sellers additionally get their marketplace account. The main store is
+        # a separate, flagged `store_profiles` row with no user.
+        if role == UserRole.SELLER:
+            db.add(
+                StoreProfile(
+                    user_id=user.id,
+                    business_name=seller_profile["business_name"],
+                    seller_type=seller_type,
+                    description=seller_profile.get("description"),
+                    contact_email=None,
+                    contact_phone=None,
+                    website_url=seller_profile.get("website_url"),
+                    account_status="pending",
+                    kyc_status="pending",
+                    is_main_store=False,
+                )
+            )
 
         # Referral attribution is recorded in the same transaction as the new
         # account. Invalid/expired codes are ignored and never block signup.
@@ -321,7 +363,22 @@ class AuthService:
 
         user_response = UserProfileResponse.model_validate(user)
 
-        return {"user": user_response, "profile": profile}
+        seller = None
+        if user.role == UserRole.SELLER:
+            from schemas.seller import SellerProfileResponse
+
+            store = (
+                db.query(StoreProfile)
+                .filter(
+                    StoreProfile.user_id == user.id,
+                    StoreProfile.is_main_store.is_(False),
+                )
+                .first()
+            )
+            if store:
+                seller = SellerProfileResponse.model_validate(store)
+
+        return {"user": user_response, "profile": profile, "seller": seller}
 
     def update_user_profile(
         self, db: Session, user_id: str, update_data: Dict[str, Any]

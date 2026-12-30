@@ -59,6 +59,51 @@ VALID_NOTIFICATION_TYPES = frozenset({
     "referral_order_created",
 })
 
+# Every notification type belongs to exactly one user preference group. Keeping
+# this mapping in one place means a missed key cannot silently send emails/push
+# under the wrong opt-out toggle.
+NOTIFICATION_TYPE_TO_GROUP = {
+    "order_confirmed": "order_updates",
+    "order_processing": "order_updates",
+    "order_shipped": "order_updates",
+    "order_delivered": "order_updates",
+    "order_cancelled": "order_updates",
+    "payment_successful": "payment_updates",
+    "payment_failed": "payment_updates",
+    "payment_refunded": "payment_updates",
+    "account_verified": "account_updates",
+    "password_changed": "account_updates",
+    "profile_updated": "account_updates",
+    "wishlist_item_back_in_stock": "promotional_offers",
+    "system_announcement": "system_announcements",
+    "promotional_offer": "promotional_offers",
+    "inspection_scheduled": "order_updates",
+    "inspection_confirmed": "order_updates",
+    "inspection_rejected": "order_updates",
+    "inspection_complete": "order_updates",
+    "agreement_update": "order_updates",
+    "agreement_created": "order_updates",
+    "agreement_approved": "order_updates",
+    "agreement_rejected": "order_updates",
+    "agreement_activated": "order_updates",
+    "agreement_completed": "order_updates",
+    "car_approved": "order_updates",
+    "car_rejected": "order_updates",
+    "property_acquired": "order_updates",
+    "installment_paid": "payment_updates",
+    "payment_reminder": "payment_updates",
+    "installment_due": "payment_updates",
+    "installment_defaulted": "payment_updates",
+    "financing_application_submitted": "account_updates",
+    "financing_application_approved": "account_updates",
+    "financing_application_rejected": "account_updates",
+    "financing_application_revoked": "account_updates",
+    "referral_confirmed": "promotional_offers",
+    "referral_qualified": "promotional_offers",
+    "referral_reward_awarded": "promotional_offers",
+    "referral_order_created": "order_updates",
+}
+
 # Best-effort fallback for types that predate their DB enum migration.
 _NOTIFICATION_TYPE_FALLBACKS = {
     "agreement_activated": "agreement_update",
@@ -126,6 +171,11 @@ def create_notification(db: Session, payload: Dict[str, Any]) -> Notification:
     # When a dedicated transactional email is already queued for the same event,
     # callers set skip_email to keep this notification in-app only.
     skip_email = bool(payload.get("skip_email"))
+    # Phase 12: callers may route a notice to a preference group other than
+    # the one implied by its type (e.g. listing_updates, dispute_updates), and
+    # mark it critical so email/push preferences cannot switch it off.
+    preference_group = payload.get("preference_group")
+    critical = bool(payload.get("critical"))
 
     # Coerce unknown/forward-added types so the INSERT can never fail with
     # `invalid input value for enum notification_type` and take down the
@@ -157,47 +207,12 @@ def create_notification(db: Session, payload: Dict[str, Any]) -> Notification:
 
     # Email dispatch logic
     channels = set(_parse_channels(notification.channels))
-    type_to_group = {
-        'order_confirmed': 'order_updates',
-        'order_processing': 'order_updates',
-        'order_shipped': 'order_updates',
-        'order_delivered': 'order_updates',
-        'order_cancelled': 'order_updates',
-        'payment_successful': 'payment_updates',
-        'payment_failed': 'payment_updates',
-        'payment_refunded': 'payment_updates',
-        'account_verified': 'account_updates',
-        'password_changed': 'account_updates',
-        'profile_updated': 'account_updates',
-        'wishlist_item_back_in_stock': 'promotional_offers',
-        'system_announcement': 'system_announcements',
-        'promotional_offer': 'promotional_offers',
-        'inspection_scheduled': 'order_updates',
-        'inspection_confirmed': 'order_updates',
-        'inspection_rejected': 'order_updates',
-        'inspection_complete': 'order_updates',
-        'agreement_update': 'order_updates',
-        'agreement_created': 'order_updates',
-        'agreement_approved': 'order_updates',
-        'agreement_rejected': 'order_updates',
-        'agreement_activated': 'order_updates',
-        'agreement_completed': 'order_updates',
-        'car_approved': 'order_updates',
-        'car_rejected': 'order_updates',
-        'property_acquired': 'order_updates',
-        'installment_paid': 'payment_updates',
-        'payment_reminder': 'payment_updates',
-        'installment_due': 'payment_updates',
-        'installment_defaulted': 'payment_updates',
-        'referral_confirmed': 'promotional_offers',
-        'referral_qualified': 'promotional_offers',
-        'referral_reward_awarded': 'promotional_offers',
-        'referral_order_created': 'order_updates',
-    }
-    group = type_to_group.get(notification.type, 'order_updates')
+    group = preference_group or NOTIFICATION_TYPE_TO_GROUP.get(
+        notification.type, "order_updates"
+    )
     if 'email' in channels and not skip_email:
         prefs = get_or_create_preferences(db, str(notification.user_id))
-        allowed = bool(getattr(prefs, f"email_{group}", True)) # Default to True
+        allowed = critical or bool(getattr(prefs, f"email_{group}", True)) # Default to True
 
         if allowed:
             # Get contact info (email and display name)
@@ -233,7 +248,7 @@ def create_notification(db: Session, payload: Dict[str, Any]) -> Notification:
     # preferences. Fire-and-forget via Celery; never breaks notification save.
     try:
         push_prefs = get_or_create_preferences(db, str(notification.user_id))
-        push_allowed = bool(getattr(push_prefs, f"push_{group}", True))
+        push_allowed = critical or bool(getattr(push_prefs, f"push_{group}", True))
         if push_allowed:
             from core.tasks import send_push_notification
             send_push_notification.delay(
@@ -259,6 +274,33 @@ def create_notification(db: Session, payload: Dict[str, Any]) -> Notification:
         logger.error(f"Error queuing push for user {notification.user_id}: {e}")
 
     return notification
+
+
+def _create_notification_deferred(fresh: Session, payload: Dict[str, Any]) -> None:
+    try:
+        create_notification(fresh, payload)
+    except Exception:
+        logger.exception(
+            "Non-fatal: deferred notification failed for user %s type %s",
+            payload.get("user_id"),
+            payload.get("type"),
+        )
+        try:
+            fresh.rollback()
+        except Exception:
+            pass
+
+
+def notify_after_commit(db: Session, payload: Dict[str, Any]) -> None:
+    """Create a notification once the caller's current transaction commits.
+
+    All order/payment/refund/payout side effects use this path so an in-app
+    row + email/push dispatch can never leak from a transaction that rolls
+    back, and so a notification never commits partial business state itself.
+    """
+    from core.seller_notifications import defer
+
+    defer(db, _create_notification_deferred, payload)
 
 
 def get_notifications(

@@ -65,6 +65,9 @@ class NotificationPreferencesChannels(BaseModel):
     account_updates: bool = True
     promotional_offers: bool = False
     system_announcements: bool = True
+    # Phase 12 seller groups.
+    listing_updates: bool = True
+    dispute_updates: bool = True
 
 
 class NotificationPreferencesOut(BaseModel):

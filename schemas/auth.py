@@ -4,6 +4,8 @@ from typing import Optional, Dict
 from datetime import datetime, date
 from uuid import UUID
 
+from schemas.seller import SellerProfileResponse
+
 # ---------------- SCHEMAS ---------------- #
 class TokenResponse(BaseModel):
     access_token: str
@@ -28,6 +30,7 @@ class GoogleAuthRequest(BaseModel):
 
 class UserRole(str, Enum):
     CUSTOMER = "customer"
+    SELLER = "seller"
     ADMIN = "admin"
 
 class LoginRequest(BaseModel):
@@ -117,7 +120,9 @@ class CustomerProfileResponse(BaseModel):
 class FullUserProfileResponse(BaseModel):
     user: UserProfileResponse
     profile: Optional[CustomerProfileResponse] = None
-    
+    # Present only for sellers; additive so existing clients keep working.
+    seller: Optional[SellerProfileResponse] = None
+
     class Config:
         from_attributes = True
 

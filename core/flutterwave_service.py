@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -46,6 +47,45 @@ def encrypt_payload(encryption_key: str, payload: Dict[str, Any]) -> str:
     raw += chr(pad_len) * pad_len
     cipher = DES3.new(derive_3des_key(encryption_key), DES3.MODE_ECB)
     return base64.b64encode(cipher.encrypt(raw.encode("utf-8"))).decode("utf-8")
+
+
+# Used only when Flutterwave keys are not configured (development and tests).
+# Codes follow the CBN/NIBSS bank codes accepted by Flutterwave.
+NIGERIAN_BANKS: List[Dict[str, str]] = [
+    {"code": "044", "name": "Access Bank"},
+    {"code": "023", "name": "Citibank Nigeria"},
+    {"code": "050", "name": "Ecobank Nigeria"},
+    {"code": "51318", "name": "FairMoney Microfinance Bank"},
+    {"code": "070", "name": "Fidelity Bank"},
+    {"code": "011", "name": "First Bank of Nigeria"},
+    {"code": "214", "name": "First City Monument Bank"},
+    {"code": "103", "name": "Globus Bank"},
+    {"code": "058", "name": "Guaranty Trust Bank"},
+    {"code": "030", "name": "Heritage Bank"},
+    {"code": "301", "name": "Jaiz Bank"},
+    {"code": "082", "name": "Keystone Bank"},
+    {"code": "50211", "name": "Kuda Bank"},
+    {"code": "303", "name": "Lotus Bank"},
+    {"code": "50515", "name": "Moniepoint Microfinance Bank"},
+    {"code": "999992", "name": "OPay"},
+    {"code": "999991", "name": "PalmPay"},
+    {"code": "104", "name": "Parallex Bank"},
+    {"code": "076", "name": "Polaris Bank"},
+    {"code": "105", "name": "PremiumTrust Bank"},
+    {"code": "101", "name": "Providus Bank"},
+    {"code": "106", "name": "Signature Bank"},
+    {"code": "221", "name": "Stanbic IBTC Bank"},
+    {"code": "068", "name": "Standard Chartered Bank"},
+    {"code": "232", "name": "Sterling Bank"},
+    {"code": "100", "name": "SunTrust Bank"},
+    {"code": "302", "name": "TAJ Bank"},
+    {"code": "102", "name": "Titan Trust Bank"},
+    {"code": "032", "name": "Union Bank of Nigeria"},
+    {"code": "033", "name": "United Bank for Africa"},
+    {"code": "215", "name": "Unity Bank"},
+    {"code": "035", "name": "Wema Bank"},
+    {"code": "057", "name": "Zenith Bank"},
+]
 
 
 class FlutterwaveService:
@@ -244,6 +284,11 @@ class FlutterwaveService:
             return {
                 "status": "success",
                 "message": "Transaction fetched successfully",
+                # Tells payment_service this came from the local mock provider,
+                # so it can substitute the stored payment's ledger values. Real
+                # provider responses never carry this marker and are still
+                # checked strictly against the ledger.
+                "_mock_provider": True,
                 "data": {"id": transaction_id, "tx_ref": "MOCK", "flw_ref": f"MOCKFLW-{transaction_id}", "amount": 0, "currency": "NGN", "charged_amount": 0, "status": "successful", "payment_type": "card",
                          "card": {"first_6digits": "553188", "last_4digits": "2950", "issuer": "MASTERCARD", "country": "NG", "type": "MASTERCARD", "expiry": "09/32"},
                          "customer": {"email": "mock@example.com", "name": "Mock", "phone_number": None}},
@@ -333,6 +378,104 @@ class FlutterwaveService:
         data = self._post("/refunds", payload, "refund")
         logger.info(f"Flutterwave refund initiated for transaction: {flw_transaction_id}")
         return data
+
+    # ── seller payouts (phase 9) ───────────────────────────────
+    # Transfers move real money, so they need BOTH provider keys and
+    # PAYOUT_TRANSFERS_ENABLED=true. Otherwise they are mocked, even when
+    # charge/refund keys are configured (development and tests).
+    def _transfers_live(self) -> bool:
+        enabled = bool(getattr(settings, "PAYOUT_TRANSFERS_ENABLED", False))
+        if enabled and not self.secret_key:
+            raise RuntimeError("Payouts are enabled but Flutterwave is not configured")
+        return enabled
+
+    def list_banks(self, country: str = "NG") -> List[Dict[str, Any]]:
+        if self._mock("banks"):
+            return [dict(bank) for bank in NIGERIAN_BANKS]
+        data = self._get(f"/banks/{country}", "banks")
+        seen: set[str] = set()
+        banks: List[Dict[str, Any]] = []
+        for item in data.get("data") or []:
+            code = str(item.get("code") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not code or not name or code in seen:
+                continue
+            seen.add(code)
+            banks.append({"code": code, "name": name})
+        return sorted(banks, key=lambda bank: bank["name"].casefold())
+
+    def resolve_account(self, account_number: str, bank_code: str) -> Dict[str, Any]:
+        """{"account_number", "account_name"}; raises ValueError if it can't be resolved."""
+        if self._mock("account resolve"):
+            return {"account_number": account_number, "account_name": "MOCK ACCOUNT NAME"}
+        try:
+            data = self._post(
+                "/accounts/resolve",
+                {"account_number": account_number, "account_bank": bank_code},
+                "account resolve",
+            )
+        except Exception as exc:
+            raise ValueError("The bank could not confirm this account number") from exc
+        info = data.get("data") or {}
+        if data.get("status") != "success" or not info.get("account_name"):
+            raise ValueError("The bank could not confirm this account number")
+        return {"account_number": info.get("account_number"), "account_name": info["account_name"]}
+
+    def transfer_fee(self, amount: Decimal, currency: str = "NGN") -> Decimal:
+        if not self._transfers_live():
+            return Decimal("0.00")
+        data = self._get(f"/transfers/fee?amount={amount}&currency={currency}&type=account", "transfer fee")
+        rows = data.get("data") or []
+        fee = rows[0].get("fee") if rows else 0
+        return Decimal(str(fee or 0)).quantize(Decimal("0.01"))
+
+    def create_transfer(
+        self, *, bank_code: str, account_number: str, amount: Decimal, reference: str, narration: str
+    ) -> Dict[str, Any]:
+        """Returns {"outcome": "accepted"|"rejected"|"unknown", "id", "status", "message"}.
+
+        "unknown" means the request may or may not have reached Flutterwave
+        (timeout/connection error): the payout must stay in processing and
+        be reconciled, never retried blindly.
+        """
+        if not self._transfers_live():
+            return {"outcome": "accepted", "id": f"MOCK-{reference}", "status": "NEW", "message": "mock"}
+        body = {
+            "account_bank": bank_code,
+            "account_number": account_number,
+            "amount": float(amount),
+            "currency": "NGN",
+            "debit_currency": "NGN",
+            "reference": reference,
+            "narration": narration[:100],
+        }
+        try:
+            response = requests.post(f"{self.base_url}/transfers", json=body, headers=self.headers, timeout=30)
+        except requests.exceptions.RequestException as exc:
+            logger.error(f"Flutterwave transfer {reference} outcome unknown: {exc}")
+            return {"outcome": "unknown", "id": None, "status": None, "message": str(exc)}
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        if response.status_code >= 500:
+            return {"outcome": "unknown", "id": None, "status": None, "message": payload.get("message")}
+        if response.status_code >= 400 or payload.get("status") != "success":
+            return {"outcome": "rejected", "id": None, "status": "FAILED", "message": payload.get("message")}
+        info = payload.get("data") or {}
+        return {"outcome": "accepted", "id": str(info.get("id")), "status": info.get("status"), "message": payload.get("message")}
+
+    def get_transfer(self, transfer_id: str) -> Dict[str, Any]:
+        """{"status": "NEW"|"PENDING"|"SUCCESSFUL"|"FAILED", "reference", "complete_message"}"""
+        if not self._transfers_live() or str(transfer_id).startswith("MOCK-"):
+            return {"status": "SUCCESSFUL", "reference": None, "complete_message": "mock"}
+        data = self._get(f"/transfers/{transfer_id}", "transfer status")
+        info = data.get("data") or {}
+        return {
+            "status": info.get("status"),
+            "reference": info.get("reference"),
+            "complete_message": info.get("complete_message"),
+        }
 
     # ── webhooks ───────────────────────────────────────────────
     def verify_webhook_signature(self, headers: Dict[str, str], raw_body: Optional[bytes] = None) -> bool:

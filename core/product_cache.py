@@ -14,7 +14,8 @@ logger = get_logger(__name__)
 
 LIST_TTL = 90
 DETAIL_TTL = 300
-VERSION = "v1"
+# v2: product payloads now include the public seller identity.
+VERSION = "v2"
 LIST_PREFIX = f"prod:{VERSION}:list"
 DETAIL_PREFIX = f"prod:{VERSION}:detail"
 

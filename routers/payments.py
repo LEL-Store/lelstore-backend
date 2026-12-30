@@ -184,12 +184,24 @@ async def verify_payment(
         if not result.get("completed"):
             # Flutterwave's top-level message often says 'success' because the API
             # request succeeded, even if the payment itself failed or is pending.
-            tx_status = (result.get("data") or {}).get("status", "pending")
-            error_msg = f"Payment status: {tx_status}"
-            if (result.get("data") or {}).get("processor_response"):
-                error_msg += f" ({result['data']['processor_response']})"
-            elif not result.get("status", False):
+            data = result.get("data") or {}
+            top_status = result.get("status")
+            provider_status = str(data.get("status") or "pending").lower()
+            processor_response = data.get("processor_response")
+
+            if top_status in (False, None) or str(top_status).lower() in ("error", "failed"):
                 error_msg = result.get("message", "Payment verification failed")
+            elif provider_status == "successful":
+                # Provider says successful but the response did not match this
+                # order's stored reference/amount/currency (failsafe rejection).
+                error_msg = (
+                    "Payment could not be matched to this order. "
+                    "Please try again or contact support."
+                )
+            else:
+                error_msg = f"Payment status: {provider_status}"
+                if processor_response:
+                    error_msg += f" ({processor_response})"
 
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
@@ -228,6 +240,12 @@ async def flutterwave_webhook(request: Request, db: Session = Depends(get_db)):
         data = webhook_data.get("data", {})
 
         payment_logger.info(f"Processing webhook event: {event}")
+
+        # Seller payout transfers (phase 9) carry `reference`, not `tx_ref`.
+        if str(event or "").startswith("transfer."):
+            from core.payout_service import payout_service
+
+            return payout_service.handle_transfer_webhook(db, data)
 
         # Handle different webhook events
         tx_ref = data.get("tx_ref")

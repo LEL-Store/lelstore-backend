@@ -74,6 +74,13 @@ class DisputeService:
         dispute = db.query(Dispute).filter(Dispute.id == dispute_id).first()
         if not dispute:
             raise HTTPException(status_code=404, detail="Dispute not found")
+        if dispute.group_id is not None:
+            # Seller disputes move money: decide them through
+            # /admin/disputes/{id}/resolve so the seller's hold is handled.
+            raise HTTPException(
+                status_code=400,
+                detail="Resolve seller disputes with POST /admin/disputes/{id}/resolve",
+            )
 
         if data.status:
             dispute.status = data.status

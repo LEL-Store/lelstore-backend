@@ -64,6 +64,46 @@ def assert_order_total_consistent(order: Order) -> None:
         )
 
 
+def assert_fulfillment_split_consistent(db: Session, order: Order) -> None:
+    """Multi-vendor: money is only taken for an order checkout has split.
+
+    Every item must sit in a fulfilment group, the groups must add up to the
+    order total, and every seller must still be able to sell (a seller may
+    have been suspended between checkout and payment). Referral reward orders
+    are main-store only and never split; legacy orders that already received
+    money before mixed-cart checkout keep their existing behaviour.
+    """
+    if order.order_type == "referral_reward":
+        return
+    groups = list(order.fulfillment_groups or [])
+    if not groups:
+        if order_completed_total(db, order.id) > 0:
+            return
+        raise HTTPException(
+            status_code=400,
+            detail="Complete checkout (delivery or pickup) before paying for this order",
+        )
+    if any(item.fulfillment_group_id is None for item in order.order_items or []):
+        raise HTTPException(
+            status_code=409,
+            detail="Your cart changed after checkout. Please review checkout and try again.",
+        )
+    split_total = sum(
+        (money(g.subtotal) + money(g.delivery_fee) for g in groups), Decimal("0.00")
+    )
+    if split_total != money(order.total_amount):
+        raise HTTPException(
+            status_code=409,
+            detail="Your order total has changed. Please review checkout and try again.",
+        )
+
+    from core.fulfillment_service import fulfillment_service
+
+    for item in order.order_items or []:
+        if item.product is not None:
+            fulfillment_service.assert_product_sellable(item.product)
+
+
 def validate_order_payment(
     db: Session,
     user_id: str,
@@ -87,6 +127,7 @@ def validate_order_payment(
             detail="Complete checkout (delivery or pickup) before paying for this order",
         )
     assert_order_total_consistent(order)
+    assert_fulfillment_split_consistent(db, order)
 
     if is_installment:
         # Installment plans have their own minimum/balance rules.

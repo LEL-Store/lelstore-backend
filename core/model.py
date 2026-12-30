@@ -2,7 +2,7 @@ from db.session import Base
 from sqlalchemy import (
     Column, String, UUID, Text, Date, Integer, DECIMAL,
     TIMESTAMP, func, Enum, ForeignKey, Boolean, Numeric, JSON,
-    UniqueConstraint, CheckConstraint, Index
+    UniqueConstraint, CheckConstraint, Index, text
 )
 from sqlalchemy.orm import relationship
 
@@ -17,7 +17,7 @@ class User(Base):
     email = Column(String(255), unique=True, index=True, nullable=False)
     hashed_password = Column(String(255), nullable=True)
     google_id = Column(String(255), unique=True, index=True, nullable=True)
-    role = Column(Enum("customer", "admin",
+    role = Column(Enum("customer", "seller", "admin",
                   name="user_roles"), default="customer")
     
     # Email verification
@@ -41,6 +41,13 @@ class User(Base):
 
     # Relationships
     profile = relationship("Profile", back_populates="user", uselist=False)
+    seller_profile = relationship(
+        "StoreProfile",
+        back_populates="user",
+        foreign_keys="StoreProfile.user_id",
+        uselist=False,
+    )
+
     @property
     def name(self):
         if self.profile and self.profile.name:
@@ -118,6 +125,12 @@ class SystemSettings(Base):
     promo_banner_cta_text = Column(String(100), nullable=True)
     promo_banner_cta_link = Column(String(255), nullable=True)
 
+    # Seller settlement and payouts (phase 9)
+    settlement_hold_days = Column(Integer, nullable=False, default=7, server_default="7")
+    min_payout_amount = Column(
+        Numeric(15, 2), nullable=False, default=1000, server_default="1000.00"
+    )
+
     updated_by_user_id = Column(UUID, ForeignKey("users.id"), nullable=True)
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
@@ -166,7 +179,7 @@ class Profile(Base):
     stats = relationship("Stats", back_populates="user", uselist=False)
 
 
-# ---------------- STORE PROFILE (single-vendor) ----------------
+# ---------------- STORE PROFILE (main store + independent sellers) ----------------
 class StoreProfile(Base):
     __tablename__ = "store_profiles"
 
@@ -177,12 +190,289 @@ class StoreProfile(Base):
     contact_phone = Column(String(50), nullable=True)
     website_url = Column(Text, nullable=True)
 
+    # Compulsory seller onboarding. Contact details and the store location are
+    # collected after signup, before KYC submission and before any publishing
+    # write. The main LEL Store row leaves these null.
+    store_state_id = Column(
+        UUID,
+        ForeignKey("delivery_states.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    store_city = Column(String(100), nullable=True)
+    store_address = Column(Text, nullable=True)
+    onboarding_completed_at = Column(TIMESTAMP, nullable=True)
+
+    # Seller identity. The main LEL Store row has no user, no seller_type and
+    # is flagged `is_main_store`; independent sellers have all of the below.
+    user_id = Column(
+        UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    seller_type = Column(
+        Enum("retailer", "car_dealer", "real_agent", name="seller_type"),
+        nullable=True,
+    )
+    account_status = Column(
+        Enum(
+            "pending", "active", "suspended", "banned", "rejected",
+            name="seller_account_status",
+        ),
+        nullable=True,
+    )
+    kyc_status = Column(
+        Enum(
+            "pending", "approved", "rejected",
+            name="seller_kyc_status",
+        ),
+        nullable=True,
+    )
+    is_main_store = Column(Boolean, nullable=False, default=False, server_default="false")
+    approved_by = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approved_at = Column(TIMESTAMP, nullable=True)
+    application_submitted_at = Column(TIMESTAMP, nullable=True)
+    status_reason = Column(Text, nullable=True)
+
+    # Step 6: KYC identity details (business owner / authorised representative).
+    full_legal_name = Column(String(255), nullable=True)
+    date_of_birth = Column(Date, nullable=True)
+    id_type = Column(String(50), nullable=True)
+    id_number = Column(String(100), nullable=True)
+    identity_document_storage_key = Column(String(512), nullable=True)
+    identity_document_filename = Column(String(255), nullable=True)
+    identity_document_content_type = Column(String(100), nullable=True)
+    identity_document_size_bytes = Column(Integer, nullable=True)
+    identity_document_uploaded_at = Column(TIMESTAMP, nullable=True)
+
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
+    @property
+    def store_state_name(self):
+        return self.store_state.state_name if self.store_state else None
+
+    @property
+    def onboarding_complete(self) -> bool:
+        return bool(
+            self.onboarding_completed_at
+            and self.contact_email
+            and self.contact_email.strip()
+            and self.contact_phone
+            and self.contact_phone.strip()
+            and self.store_state_id
+            and self.store_city
+            and self.store_city.strip()
+            and self.store_address
+            and self.store_address.strip()
+        )
+
+    __table_args__ = (
+        CheckConstraint(
+            "(is_main_store IS TRUE AND user_id IS NULL) OR "
+            "(is_main_store IS FALSE AND user_id IS NOT NULL "
+            "AND seller_type IS NOT NULL AND account_status IS NOT NULL "
+            "AND kyc_status IS NOT NULL)",
+            name="ck_store_profiles_seller_shape",
+        ),
+        Index("uq_store_profiles_user_id", "user_id", unique=True),
+        Index(
+            "uq_store_profiles_main_store",
+            "is_main_store",
+            unique=True,
+            postgresql_where=text("is_main_store IS TRUE"),
+        ),
+        CheckConstraint(
+            "onboarding_completed_at IS NULL OR ("
+            "contact_email IS NOT NULL AND btrim(contact_email) <> '' AND "
+            "contact_phone IS NOT NULL AND btrim(contact_phone) <> '' AND "
+            "store_state_id IS NOT NULL AND "
+            "store_city IS NOT NULL AND btrim(store_city) <> '' AND "
+            "store_address IS NOT NULL AND btrim(store_address) <> ''"
+            ")",
+            name="ck_store_profiles_onboarding_complete",
+        ),
+    )
+
     # Relationships
+    user = relationship(
+        "User", back_populates="seller_profile", foreign_keys=[user_id]
+    )
+    approved_by_user = relationship("User", foreign_keys=[approved_by])
+    store_state = relationship("DeliveryState")
     products = relationship("Product", back_populates="seller")
     payments = relationship("Payment", back_populates="seller")
+    kyc_documents = relationship(
+        "SellerKycDocument",
+        back_populates="seller",
+        cascade="all, delete-orphan",
+    )
+    status_history = relationship(
+        "SellerStatusHistory",
+        back_populates="seller",
+        cascade="all, delete-orphan",
+        order_by="SellerStatusHistory.created_at.desc()",
+    )
+    delivery_states = relationship(
+        "SellerDeliveryState",
+        back_populates="seller",
+        cascade="all, delete-orphan",
+    )
+
+
+# ---------------- SELLER DELIVERY ----------------
+class SellerDeliveryState(Base):
+    """A seller's own delivery coverage and price for one Nigerian state.
+
+    This is deliberately separate from `DeliveryState`, which belongs to the
+    main LEL Store. A seller is served only in states they explicitly
+    configured and left active, at their own price; there is no fallback to
+    main-store prices and no main-store free-delivery rule.
+
+    `delivery_price` may be NULL only while the state is inactive (the plan's
+    "not served" row). Activating a state requires a price.
+    """
+
+    __tablename__ = "seller_delivery_states"
+    __table_args__ = (
+        UniqueConstraint(
+            "seller_id", "state_name", name="uq_seller_delivery_state"
+        ),
+        CheckConstraint(
+            "is_active IS FALSE OR delivery_price IS NOT NULL",
+            name="ck_seller_delivery_active_price",
+        ),
+        CheckConstraint(
+            "delivery_price IS NULL OR delivery_price >= 0",
+            name="ck_seller_delivery_price_non_negative",
+        ),
+        CheckConstraint(
+            "estimated_days_min IS NULL OR estimated_days_max IS NULL "
+            "OR estimated_days_max >= estimated_days_min",
+            name="ck_seller_delivery_days_range",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    seller_id = Column(
+        UUID,
+        ForeignKey("store_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # Canonical Nigerian state name (e.g. "Lagos", "FCT"); validated in
+    # `core/nigeria_states.py` so coverage can be compared reliably.
+    state_name = Column(String(100), nullable=False)
+    delivery_price = Column(Numeric(15, 2), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    # Step 6: estimated delivery window shown next to the price.
+    estimated_days_min = Column(Integer, nullable=True)
+    estimated_days_max = Column(Integer, nullable=True)
+
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    updated_at = Column(
+        TIMESTAMP,
+        server_default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
+    )
+
+    seller = relationship("StoreProfile", back_populates="delivery_states")
+
+
+# ---------------- SELLER KYC / APPROVAL ----------------
+class SellerKycRequirement(Base):
+    """Admin-configured catalog of documents a seller must upload.
+
+    Mirrors `FinancingDocumentRequirement`. `seller_type` is optional: NULL
+    means the requirement applies to every seller, otherwise only to that
+    seller type (e.g. a car-dealer licence).
+    """
+
+    __tablename__ = "seller_kyc_requirements"
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    seller_type = Column(
+        Enum("retailer", "car_dealer", "real_agent", name="seller_type"),
+        nullable=True,
+    )
+    is_required = Column(Boolean, nullable=False, default=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    display_order = Column(Integer, nullable=False, default=0)
+
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
+
+    documents = relationship("SellerKycDocument", back_populates="requirement")
+
+
+class SellerKycDocument(Base):
+    __tablename__ = "seller_kyc_documents"
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    seller_id = Column(
+        UUID,
+        ForeignKey("store_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    requirement_id = Column(
+        UUID,
+        ForeignKey("seller_kyc_requirements.id"),
+        nullable=False,
+        index=True,
+    )
+    original_filename = Column(String(255), nullable=False)
+    # Opaque key under KYC_STORAGE_DIR. Never expose this path to clients.
+    storage_key = Column(String(512), nullable=False, unique=True)
+    content_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    status = Column(
+        Enum(
+            "pending", "approved", "rejected",
+            name="kyc_document_status",
+        ),
+        nullable=False,
+        default="pending",
+    )
+    review_notes = Column(Text, nullable=True)
+    uploaded_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    reviewed_at = Column(TIMESTAMP, nullable=True)
+    reviewed_by = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    seller = relationship("StoreProfile", back_populates="kyc_documents")
+    requirement = relationship("SellerKycRequirement", back_populates="documents")
+    reviewer = relationship("User", foreign_keys=[reviewed_by])
+
+
+class SellerStatusHistory(Base):
+    """Append-only record of seller account/KYC transitions."""
+
+    __tablename__ = "seller_status_history"
+
+    id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
+    seller_id = Column(
+        UUID,
+        ForeignKey("store_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    actor_id = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    action = Column(String(50), nullable=False)
+    from_account_status = Column(String(30), nullable=True)
+    to_account_status = Column(String(30), nullable=True)
+    from_kyc_status = Column(String(30), nullable=True)
+    to_kyc_status = Column(String(30), nullable=True)
+    reason = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+
+    seller = relationship("StoreProfile", back_populates="status_history")
+    actor = relationship("User", foreign_keys=[actor_id])
 
 
 # ---------------- CATEGORIES ----------------
@@ -216,10 +506,25 @@ class Product(Base):
     discount_starts_at = Column(TIMESTAMP, nullable=True, default=None)
     discount_ends_at = Column(TIMESTAMP, nullable=True, default=None)
     stock_quantity = Column(Integer, default=0)
+    # Phase 12: last stock level the seller was alerted about (low / out),
+    # cleared once restocked, so each drop is notified once.
+    stock_alert_level = Column(String(10), nullable=True)
     category_id = Column(UUID, ForeignKey("categories.id"), nullable=False)
     status = Column(Enum("active", "inactive", "out_of_stock",
                     name="product_status"), default="active")
     amenities = Column(JSON, nullable=True, default=list)
+    # Step 6: listing lifecycle/moderation (independent of the storefront status).
+    lifecycle_status = Column(String(20), nullable=False, default="published", server_default="published")
+    lifecycle_reason = Column(Text, nullable=True)
+    # Step 6: product attributes shown on the seller listing form.
+    brand = Column(String(120), nullable=True)
+    condition = Column(String(50), nullable=True)
+    colour = Column(String(80), nullable=True)
+    size_variant = Column(String(120), nullable=True)
+    warranty = Column(String(120), nullable=True)
+    key_attributes = Column(JSON, nullable=True, default=list)
+    # Step 6: public product detail views.
+    views_count = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
     ), onupdate=func.current_timestamp())
@@ -302,10 +607,24 @@ class Order(Base):
     delivery_addr = relationship("Address", back_populates="orders")
     order_items = relationship(
         "OrderItem", back_populates="order", cascade="all, delete-orphan")
+    fulfillment_groups = relationship(
+        "OrderFulfillmentGroup",
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="OrderFulfillmentGroup.created_at.asc()",
+    )
     payments = relationship("Payment", back_populates="order")
 
 
 # ---------------- ORDER ITEMS ----------------
+# One shared Enum instance so both order items and fulfillment groups use the
+# exact same Postgres type (`order_item_status`) instead of creating it twice.
+ORDER_ITEM_STATUS_VALUES = (
+    "pending", "processing", "paid", "shipped", "delivered", "cancelled",
+)
+order_item_status_enum = Enum(*ORDER_ITEM_STATUS_VALUES, name="order_item_status")
+
+
 class OrderItem(Base):
     __tablename__ = "order_items"
 
@@ -317,8 +636,15 @@ class OrderItem(Base):
         "products.id", ondelete="CASCADE"), nullable=False)
     quantity = Column(Integer, nullable=False)
     price = Column(Numeric(15, 2), nullable=False)
-    status = Column(Enum("pending", "processing", "paid", "shipped", "delivered", "cancelled", 
-                        name="order_item_status"), default="pending", nullable=False)
+    status = Column(order_item_status_enum, default="pending", nullable=False)
+    # Phase 6: the seller/sub-order this line belongs to. NULL only on legacy
+    # rows created before mixed-cart checkout; new rows are always grouped.
+    fulfillment_group_id = Column(
+        UUID,
+        ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
     ), onupdate=func.current_timestamp())
@@ -326,6 +652,132 @@ class OrderItem(Base):
     # Relationships
     order = relationship("Order", back_populates="order_items")
     product = relationship("Product", back_populates="order_items")
+    fulfillment_group = relationship(
+        "OrderFulfillmentGroup", back_populates="items"
+    )
+
+
+# ---------------- FULFILLMENT GROUPS ----------------
+class OrderFulfillmentGroup(Base):
+    """One seller's (or the main store's) slice of a customer order.
+
+    A mixed cart creates one group per fulfilment owner. Each group snapshots
+    its own items subtotal, delivery fee, delivery policy and destination at
+    checkout, so later price changes never rewrite a placed order. This is the
+    unit phase 7 seller order management operates on.
+    """
+
+    __tablename__ = "order_fulfillment_groups"
+    __table_args__ = (
+        UniqueConstraint(
+            "order_id", "seller_id", name="uq_order_fulfillment_group_seller"
+        ),
+        CheckConstraint(
+            "delivery_policy IN ('main_store', 'seller', 'pickup')",
+            name="ck_fulfillment_group_delivery_policy",
+        ),
+        CheckConstraint(
+            "subtotal >= 0 AND delivery_fee >= 0",
+            name="ck_fulfillment_group_non_negative_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, index=True,
+                default=func.gen_random_uuid())
+    order_id = Column(
+        UUID, ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    seller_id = Column(
+        UUID, ForeignKey("store_profiles.id"), nullable=False, index=True
+    )
+    subtotal = Column(Numeric(15, 2), nullable=False, default=0)
+    delivery_fee = Column(Numeric(15, 2), nullable=False, default=0)
+    delivery_policy = Column(String(20), nullable=False, default="main_store")
+    delivery_state = Column(String(100), nullable=True)
+    status = Column(
+        order_item_status_enum, nullable=False, server_default="pending"
+    )
+    # Phase 7 seller fulfilment metadata.
+    carrier = Column(String(100), nullable=True)
+    tracking_number = Column(String(255), nullable=True)
+    cancellation_reason = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+    updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(
+    ), onupdate=func.current_timestamp())
+
+    # Relationships
+    order = relationship("Order", back_populates="fulfillment_groups")
+    seller = relationship("StoreProfile")
+    items = relationship("OrderItem", back_populates="fulfillment_group")
+    events = relationship(
+        "OrderFulfillmentEvent",
+        back_populates="group",
+        cascade="all, delete-orphan",
+        order_by="OrderFulfillmentEvent.created_at.asc()",
+    )
+
+    @property
+    def seller_name(self):
+        return self.seller.business_name if self.seller else None
+
+    # Phase 12 contact privacy: customers see the store's name and city; the
+    # store's address and phone only for a paid pickup order. Never the
+    # seller's personal or KYC details.
+    @property
+    def seller_city(self):
+        if self.seller is None or self.seller.is_main_store:
+            return None
+        return self.seller.store_city
+
+    @property
+    def pickup_contact(self):
+        seller = self.seller
+        if (
+            seller is None or seller.is_main_store or self.delivery_policy != "pickup"
+            or self.status in ("pending", "cancelled")
+        ):
+            return None
+        return {
+            "address": seller.store_address,
+            "city": seller.store_city,
+            "state": seller.store_state_name,
+            "phone": seller.contact_phone,
+        }
+
+    @property
+    def is_main_store(self) -> bool:
+        return self.delivery_policy in ("main_store", "pickup")
+
+
+class OrderFulfillmentEvent(Base):
+    """Durable status/audit trail for one seller's fulfilment group.
+
+    Phase 7 sellers move their own group through paid → processing → shipped →
+    delivered, or cancel it with a reason. Payment reconciliation and admin
+    order actions also record events so the timeline never depends on a single
+    mutable `updated_at` column.
+    """
+
+    __tablename__ = "order_fulfillment_group_events"
+
+    id = Column(UUID, primary_key=True, index=True,
+                default=func.gen_random_uuid())
+    group_id = Column(
+        UUID,
+        ForeignKey("order_fulfillment_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status = Column(order_item_status_enum, nullable=False)
+    actor_user_id = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_role = Column(String(20), nullable=True)
+    note = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+
+    group = relationship("OrderFulfillmentGroup", back_populates="events")
 
 
 # ---------------- PAYMENTS ----------------
@@ -573,6 +1025,13 @@ class NotificationPreferences(Base):
     in_app_account_updates = Column(Boolean, default=True)
     in_app_promotional_offers = Column(Boolean, default=True)
     in_app_system_announcements = Column(Boolean, default=True)
+    # Phase 12 seller groups.
+    email_listing_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    push_listing_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    in_app_listing_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    email_dispute_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    push_dispute_updates = Column(Boolean, nullable=False, default=True, server_default="true")
+    in_app_dispute_updates = Column(Boolean, nullable=False, default=True, server_default="true")
 
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
@@ -596,7 +1055,9 @@ class Car(Base):
     monthly_allowed = Column(Boolean, nullable=False, default=True)
 
     status = Column(Enum("available", "out_of_stock", name="car_listing_status"), default="available")
-    
+    lifecycle_status = Column(String(20), nullable=False, default="published", server_default="published")
+    lifecycle_reason = Column(Text, nullable=True)
+
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
@@ -651,16 +1112,18 @@ class Property(Base):
 
     listing_type = Column(Enum("sale", "rental", "professional", name="listing_type"), default="sale")
     status = Column(Enum("available", "pending_inspection", "property_inspected", "awaiting_payment", 
-                        "reserved", "sold", "rented", "under_financing", "acquired", name="property_status"), default="available")
-    
+                        "reserved", "sold", "rented", "under_financing", "acquired", "disabled", name="property_status"), default="available")
+    lifecycle_status = Column(String(20), nullable=False, default="published", server_default="published")
+    lifecycle_reason = Column(Text, nullable=True)
+
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
     # Relationships
     seller = relationship("StoreProfile")
     images = relationship("AssetImage", back_populates="property", cascade="all, delete-orphan")
-    inspections = relationship("GeneralInspection", primaryjoin="and_(Property.id==foreign(GeneralInspection.asset_id), GeneralInspection.asset_type=='property')", back_populates="property", cascade="all, delete-orphan")
-    agreements = relationship("GeneralAgreement", primaryjoin="and_(Property.id==foreign(GeneralAgreement.asset_id), GeneralAgreement.asset_type=='property')", back_populates="property", cascade="all, delete-orphan")
+    inspections = relationship("GeneralInspection", primaryjoin="and_(Property.id==foreign(GeneralInspection.asset_id), GeneralInspection.asset_type=='property')", back_populates="property", cascade="all, delete-orphan", overlaps="inspections")
+    agreements = relationship("GeneralAgreement", primaryjoin="and_(Property.id==foreign(GeneralAgreement.asset_id), GeneralAgreement.asset_type=='property')", back_populates="property", cascade="all, delete-orphan", overlaps="agreements")
     units = relationship("PropertyUnit", back_populates="property", cascade="all, delete-orphan")
 
 
@@ -709,8 +1172,8 @@ class GeneralInspection(Base):
     # Relationships
     seller = relationship("StoreProfile")
     user = relationship("User", back_populates="inspections")
-    car = relationship("Car", primaryjoin="and_(foreign(GeneralInspection.asset_id)==Car.id, GeneralInspection.asset_type=='automotive')", back_populates="inspections", overlaps="inspections")
-    property = relationship("Property", primaryjoin="and_(foreign(GeneralInspection.asset_id)==Property.id, GeneralInspection.asset_type=='property')", back_populates="inspections", overlaps="inspections")
+    car = relationship("Car", primaryjoin="and_(foreign(GeneralInspection.asset_id)==Car.id, GeneralInspection.asset_type=='automotive')", back_populates="inspections", overlaps="property,inspections")
+    property = relationship("Property", primaryjoin="and_(foreign(GeneralInspection.asset_id)==Property.id, GeneralInspection.asset_type=='property')", back_populates="inspections", overlaps="car,inspections")
 
 
 class GeneralAgreement(Base):
@@ -746,8 +1209,8 @@ class GeneralAgreement(Base):
     user = relationship("User", back_populates="agreements")
     inspection = relationship("GeneralInspection")
     payments = relationship("Payment", back_populates="agreement")
-    car = relationship("Car", primaryjoin="and_(foreign(GeneralAgreement.asset_id)==Car.id, GeneralAgreement.asset_type=='automotive')", back_populates="agreements", overlaps="agreements")
-    property = relationship("Property", primaryjoin="and_(foreign(GeneralAgreement.asset_id)==Property.id, GeneralAgreement.asset_type=='property')", back_populates="agreements", overlaps="agreements")
+    car = relationship("Car", primaryjoin="and_(foreign(GeneralAgreement.asset_id)==Car.id, GeneralAgreement.asset_type=='automotive')", back_populates="agreements", overlaps="property,agreements")
+    property = relationship("Property", primaryjoin="and_(foreign(GeneralAgreement.asset_id)==Property.id, GeneralAgreement.asset_type=='property')", back_populates="agreements", overlaps="car,agreements")
 
 
 class PaymentMandate(Base):
@@ -873,6 +1336,13 @@ class AuditLog(Base):
 
 class Dispute(Base):
     __tablename__ = "disputes"
+    __table_args__ = (
+        # One open dispute per seller group.
+        Index(
+            "uq_dispute_open_group", "group_id", unique=True,
+            postgresql_where=text("group_id IS NOT NULL AND status NOT IN ('resolved', 'closed')"),
+        ),
+    )
 
     id = Column(UUID, primary_key=True, index=True, default=func.gen_random_uuid())
     user_id = Column(UUID, ForeignKey("users.id"), nullable=False, index=True)
@@ -881,14 +1351,37 @@ class Dispute(Base):
     
     title = Column(String(255), nullable=False)
     reason = Column(Text, nullable=False)
-    status = Column(Enum("open", "under_review", "resolved", "closed", name="dispute_status_enum"), default="open")
+    status = Column(
+        Enum("open", "under_review", "resolved", "closed", "awaiting_seller", name="dispute_status_enum"),
+        default="open",
+    )
     resolution_notes = Column(Text, nullable=True)
+
+    # Phase 10: a dispute against one independent seller's part of an order.
+    # Legacy disputes (whole order / agreement) leave these empty.
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=True, index=True)
+    reason_code = Column(String(30), nullable=True)
+    requested_outcome = Column(String(20), nullable=True)
+    # [{"order_item_id": ..., "quantity": n}] — the items the customer disputes.
+    items = Column(JSON, nullable=True)
+    seller_response_due_at = Column(TIMESTAMP(timezone=True), nullable=True, index=True)
+    seller_reminded_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    seller_responded_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    escalated_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    outcome = Column(String(20), nullable=True)
+    resolution_reason = Column(Text, nullable=True)
+    resolved_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    resolved_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    refund_id = Column(UUID, ForeignKey("order_group_refunds.id", ondelete="SET NULL"), nullable=True)
     
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(TIMESTAMP, server_default=func.current_timestamp(), onupdate=func.current_timestamp())
 
     # Relationships
-    user = relationship("User")
+    user = relationship("User", foreign_keys=[user_id])
     order = relationship("Order")
     agreement = relationship("GeneralAgreement")
 
@@ -1237,3 +1730,529 @@ class ReferralEvent(Base):
                            nullable=True)
     details = Column(JSON, nullable=True)
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
+
+
+# ---------------- PLATFORM COMMISSION (phase 8) ----------------
+#
+# Commission rules and order commission snapshots are append-only financial
+# records. A database trigger rejects UPDATE and DELETE on them; the only
+# change allowed is a referencing column (listed per table) becoming NULL
+# when the row it points at is deleted (e.g. a buyer's account deletion).
+
+IMMUTABLE_ROW_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION lel_immutable_row() RETURNS trigger AS $$
+DECLARE
+    old_row jsonb;
+    new_row jsonb;
+    col text;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION '% rows are immutable and cannot be deleted', TG_TABLE_NAME
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    old_row := to_jsonb(OLD);
+    new_row := to_jsonb(NEW);
+    IF TG_NARGS > 0 THEN
+        FOREACH col IN ARRAY TG_ARGV LOOP
+            IF new_row->>col IS NOT NULL
+               AND (new_row->col) IS DISTINCT FROM (old_row->col) THEN
+                RAISE EXCEPTION '%.% can only be cleared, not changed', TG_TABLE_NAME, col
+                    USING ERRCODE = 'integrity_constraint_violation';
+            END IF;
+            old_row := old_row - col;
+            new_row := new_row - col;
+        END LOOP;
+    END IF;
+    IF old_row IS DISTINCT FROM new_row THEN
+        RAISE EXCEPTION '% rows are immutable', TG_TABLE_NAME
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+"""
+
+
+def immutable_trigger_sql(table: str, *clearable_columns: str) -> str:
+    args = ", ".join(f"'{c}'" for c in clearable_columns)
+    return (
+        f"CREATE TRIGGER trg_{table}_immutable BEFORE UPDATE OR DELETE ON {table} "
+        f"FOR EACH ROW EXECUTE FUNCTION lel_immutable_row({args});"
+    )
+
+
+class CommissionRule(Base):
+    """One version of the platform commission setting.
+
+    Never edited: a change inserts a new row. The rule in force is the newest
+    row whose ``effective_from`` has passed (ties broken by ``created_at``).
+    """
+
+    __tablename__ = "commission_rules"
+    __table_args__ = (
+        CheckConstraint(
+            "rate_percent >= 0 AND rate_percent <= 100",
+            name="ck_commission_rules_rate_range",
+        ),
+        CheckConstraint(
+            "calculation_method IN ('per_product', 'per_order')",
+            name="ck_commission_rules_method",
+        ),
+        CheckConstraint(
+            "length(btrim(reason)) > 0", name="ck_commission_rules_reason"
+        ),
+        Index("ix_commission_rules_effective", "effective_from", "created_at"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    rate_percent = Column(Numeric(5, 2), nullable=False)
+    calculation_method = Column(String(20), nullable=False)
+    effective_from = Column(TIMESTAMP(timezone=True), nullable=False)
+    reason = Column(Text, nullable=False)
+    created_by_user_id = Column(
+        UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    created_by = relationship("User")
+
+
+class OrderCommissionSnapshot(Base):
+    """Commission charged on one independent seller's fulfilment group.
+
+    Taken once, when the order becomes fully paid, with the rule in force at
+    that moment. Amounts never change afterwards; Phase 9 reversals are ledger
+    entries, not edits. ``order_id``/``group_id`` become NULL only if the
+    order itself is deleted, so the financial record survives.
+    """
+
+    __tablename__ = "order_commission_snapshots"
+    __table_args__ = (
+        UniqueConstraint("group_id", name="uq_order_commission_snapshot_group"),
+        CheckConstraint(
+            "calculation_method IN ('per_product', 'per_order')",
+            name="ck_order_commission_snapshots_method",
+        ),
+        CheckConstraint(
+            "base_amount >= 0 AND commission_amount >= 0 AND delivery_fee >= 0 "
+            "AND commission_amount <= base_amount",
+            name="ck_order_commission_snapshots_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    order_id = Column(
+        UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    group_id = Column(
+        UUID,
+        ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    seller_id = Column(
+        UUID, ForeignKey("store_profiles.id"), nullable=False, index=True
+    )
+    rule_id = Column(UUID, ForeignKey("commission_rules.id"), nullable=False)
+    rate_percent = Column(Numeric(5, 2), nullable=False)
+    calculation_method = Column(String(20), nullable=False)
+    base_amount = Column(Numeric(15, 2), nullable=False)
+    commission_amount = Column(Numeric(15, 2), nullable=False)
+    delivery_fee = Column(Numeric(15, 2), nullable=False)
+    # What the seller is owed for this group: items - commission + delivery.
+    seller_net_amount = Column(Numeric(15, 2), nullable=False)
+    currency = Column(String(3), nullable=False, server_default="NGN")
+    created_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    rule = relationship("CommissionRule")
+    seller = relationship("StoreProfile")
+    lines = relationship(
+        "OrderCommissionSnapshotLine",
+        back_populates="snapshot",
+        order_by="OrderCommissionSnapshotLine.created_at.asc()",
+    )
+
+
+class OrderCommissionSnapshotLine(Base):
+    """Per-item commission inside a snapshot, so partial refunds can reverse
+    exactly the commission charged on the refunded lines."""
+
+    __tablename__ = "order_commission_snapshot_lines"
+    __table_args__ = (
+        CheckConstraint(
+            "quantity > 0 AND unit_price >= 0 AND line_base >= 0 "
+            "AND line_commission >= 0 AND line_commission <= line_base",
+            name="ck_order_commission_snapshot_lines_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    snapshot_id = Column(
+        UUID,
+        ForeignKey("order_commission_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    order_item_id = Column(
+        UUID, ForeignKey("order_items.id", ondelete="SET NULL"), nullable=True
+    )
+    product_id = Column(UUID, nullable=True)
+    quantity = Column(Integer, nullable=False)
+    unit_price = Column(Numeric(15, 2), nullable=False)
+    line_base = Column(Numeric(15, 2), nullable=False)
+    line_commission = Column(Numeric(15, 2), nullable=False)
+    created_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    snapshot = relationship("OrderCommissionSnapshot", back_populates="lines")
+
+
+def _install_immutability(table, clearable):
+    from sqlalchemy import DDL, event
+
+    # DDL text is %-formatted by the driver; double the plpgsql % markers.
+    event.listen(
+        table, "after_create", DDL(IMMUTABLE_ROW_FUNCTION_SQL.replace("%", "%%"))
+    )
+    event.listen(
+        table, "after_create", DDL(immutable_trigger_sql(table.name, *clearable))
+    )
+
+
+_install_immutability(CommissionRule.__table__, ("created_by_user_id",))
+_install_immutability(OrderCommissionSnapshot.__table__, ("order_id", "group_id"))
+_install_immutability(OrderCommissionSnapshotLine.__table__, ("order_item_id",))
+
+
+
+# ---------------- SELLER LEDGER, SETTLEMENT AND PAYOUTS (phase 9) ----------------
+#
+# Balances are never stored: they are sums of immutable ledger entries per
+# bucket. Moving money between buckets (pending -> available, available ->
+# payout_processing, ...) is a pair of entries with the same ``event_key``.
+
+LEDGER_BUCKETS = ("pending", "available", "held", "payout_processing", "paid_out")
+LEDGER_ENTRY_TYPES = (
+    "sale", "commission", "delivery_fee",
+    "refund", "commission_reversal", "delivery_fee_refund",
+    "hold", "release", "adjustment",
+    "payout", "payout_reversal", "payout_paid",
+)
+
+
+class SellerSettlement(Base):
+    """Release state of one independent seller's group of a paid order.
+
+    pending  -> waiting for the customer (or an admin) to confirm receipt
+    holding  -> receipt confirmed; money becomes available at ``available_at``
+    available-> released to the seller's available balance
+    held     -> frozen while a dispute on the order is open
+    reversed -> fully refunded/cancelled; nothing left to release
+    """
+
+    __tablename__ = "seller_settlements"
+    __table_args__ = (
+        UniqueConstraint("group_id", name="uq_seller_settlement_group"),
+        CheckConstraint(
+            "status IN ('pending', 'holding', 'available', 'held', 'reversed')",
+            name="ck_seller_settlements_status",
+        ),
+        CheckConstraint(
+            "confirmed_by IS NULL OR confirmed_by IN ('customer', 'admin')",
+            name="ck_seller_settlements_confirmed_by",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    order_id = Column(UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True
+    )
+    snapshot_id = Column(UUID, ForeignKey("order_commission_snapshots.id"), nullable=False)
+    status = Column(String(20), nullable=False, default="pending", server_default="pending")
+    # Where the settlement's remaining money currently sits in the ledger.
+    bucket = Column(String(20), nullable=False, default="pending", server_default="pending")
+    confirmed_by = Column(String(20), nullable=True)
+    confirmed_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    confirmed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    hold_days = Column(Integer, nullable=True)
+    available_at = Column(TIMESTAMP(timezone=True), nullable=True, index=True)
+    released_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    held_reason = Column(Text, nullable=True)
+    # Phase 10: while a dispute on this group is open the settlement is held;
+    # these remember what to go back to (and the hold time left) afterwards.
+    held_from_status = Column(String(20), nullable=True)
+    # Phase 12: when the seller's daily "money available" summary covered it.
+    release_notified_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    hold_remaining_seconds = Column(Integer, nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    seller = relationship("StoreProfile")
+    snapshot = relationship("OrderCommissionSnapshot")
+    group = relationship("OrderFulfillmentGroup")
+
+
+class SellerPayoutAccount(Base):
+    """A seller's bank account for payouts. Never edited after verification;
+    a change adds a new row and marks the old one ``replaced``."""
+
+    __tablename__ = "seller_payout_accounts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('verified', 'needs_review', 'rejected', 'replaced')",
+            name="ck_seller_payout_accounts_status",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    bank_code = Column(String(20), nullable=False)
+    bank_name = Column(String(255), nullable=True)
+    account_number = Column(String(20), nullable=False)
+    account_name = Column(String(255), nullable=False)
+    name_matches = Column(Boolean, nullable=False, default=False)
+    status = Column(String(20), nullable=False)
+    # Payouts to this account are allowed only from this moment (48h after a change).
+    payouts_allowed_from = Column(TIMESTAMP(timezone=True), nullable=False)
+    review_note = Column(Text, nullable=True)
+    reviewed_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+    seller = relationship("StoreProfile")
+
+    @property
+    def account_number_masked(self) -> str:
+        number = self.account_number or ""
+        return ("*" * max(len(number) - 4, 0)) + number[-4:]
+
+
+class SellerPayout(Base):
+    """A seller's withdrawal request and its transfer."""
+
+    __tablename__ = "seller_payouts"
+    __table_args__ = (
+        UniqueConstraint("seller_id", "idempotency_key", name="uq_seller_payout_idempotency"),
+        UniqueConstraint("reference", name="uq_seller_payout_reference"),
+        CheckConstraint(
+            "status IN ('requested', 'processing', 'paid', 'failed', 'rejected')",
+            name="ck_seller_payouts_status",
+        ),
+        CheckConstraint(
+            "amount > 0 AND fee >= 0 AND net_amount > 0 AND net_amount = amount - fee",
+            name="ck_seller_payouts_amounts",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    payout_account_id = Column(UUID, ForeignKey("seller_payout_accounts.id"), nullable=False)
+    amount = Column(Numeric(15, 2), nullable=False)
+    fee = Column(Numeric(15, 2), nullable=False)
+    net_amount = Column(Numeric(15, 2), nullable=False)
+    currency = Column(String(3), nullable=False, server_default="NGN")
+    status = Column(String(20), nullable=False, default="requested", server_default="requested")
+    idempotency_key = Column(String(100), nullable=False)
+    reference = Column(String(100), nullable=False)
+    provider_transfer_id = Column(String(100), nullable=True)
+    provider_status = Column(String(50), nullable=True)
+    failure_reason = Column(Text, nullable=True)
+    approved_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    completed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    seller = relationship("StoreProfile")
+    payout_account = relationship("SellerPayoutAccount")
+
+
+class OrderGroupRefund(Base):
+    """A refund of (part of) one seller group, approved by an admin and sent
+    back to the customer through the payment provider."""
+
+    __tablename__ = "order_group_refunds"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('requested', 'completed', 'failed', 'rejected')",
+            name="ck_order_group_refunds_status",
+        ),
+        CheckConstraint("amount > 0", name="ck_order_group_refunds_amount"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    order_id = Column(UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    amount = Column(Numeric(15, 2), nullable=False)
+    items_amount = Column(Numeric(15, 2), nullable=False)
+    delivery_fee_amount = Column(Numeric(15, 2), nullable=False)
+    # [{"order_item_id": ..., "quantity": n}] — the refunded lines.
+    lines = Column(JSON, nullable=False)
+    reason = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="requested", server_default="requested")
+    requested_by_role = Column(String(20), nullable=False)
+    requested_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    decided_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    decided_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    provider_data = Column(JSON, nullable=True)
+    failure_reason = Column(Text, nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+    seller = relationship("StoreProfile")
+
+
+class SellerLedgerEntry(Base):
+    """Immutable record of one money movement for a seller."""
+
+    __tablename__ = "seller_ledger_entries"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_seller_ledger_idempotency"),
+        CheckConstraint(
+            "bucket IN ('pending', 'available', 'held', 'payout_processing', 'paid_out')",
+            name="ck_seller_ledger_bucket",
+        ),
+        CheckConstraint(
+            "entry_type IN ('sale', 'commission', 'delivery_fee', 'refund', "
+            "'commission_reversal', 'delivery_fee_refund', 'hold', 'release', "
+            "'adjustment', 'payout', 'payout_reversal', 'payout_paid')",
+            name="ck_seller_ledger_entry_type",
+        ),
+        CheckConstraint("amount <> 0", name="ck_seller_ledger_nonzero"),
+        Index("ix_seller_ledger_seller_created", "seller_id", "created_at"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False)
+    entry_type = Column(String(30), nullable=False)
+    bucket = Column(String(20), nullable=False)
+    amount = Column(Numeric(15, 2), nullable=False)  # signed
+    currency = Column(String(3), nullable=False, server_default="NGN")
+    description = Column(Text, nullable=False)
+    idempotency_key = Column(String(200), nullable=False)
+    # Entries that belong together (e.g. both legs of a release) share this.
+    event_key = Column(String(200), nullable=False, index=True)
+    settlement_id = Column(UUID, ForeignKey("seller_settlements.id"), nullable=True, index=True)
+    order_id = Column(UUID, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    group_id = Column(
+        UUID, ForeignKey("order_fulfillment_groups.id", ondelete="SET NULL"), nullable=True
+    )
+    payout_id = Column(UUID, ForeignKey("seller_payouts.id"), nullable=True, index=True)
+    refund_id = Column(UUID, ForeignKey("order_group_refunds.id"), nullable=True)
+    created_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+_install_immutability(
+    SellerLedgerEntry.__table__, ("order_id", "group_id", "created_by_user_id")
+)
+
+
+# ---------------- PHASE 10: DISPUTE CASE FILES AND CUSTOMER REPORTS ----------------
+
+DISPUTE_REASONS = ("not_received", "damaged", "wrong_item", "missing_items", "not_as_described", "other")
+REPORT_REASONS = ("counterfeit", "prohibited", "misleading", "scam", "offensive", "other")
+
+
+class DisputeMessage(Base):
+    """One entry on a dispute's case file: a message from a party, an
+    admin note (``internal`` = admins only) or a system timeline event."""
+
+    __tablename__ = "dispute_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "author_role IN ('customer', 'seller', 'admin', 'system')", name="ck_dispute_messages_role"
+        ),
+        CheckConstraint("kind IN ('message', 'event')", name="ck_dispute_messages_kind"),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    dispute_id = Column(UUID, ForeignKey("disputes.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    author_role = Column(String(20), nullable=False)
+    kind = Column(String(20), nullable=False, default="message", server_default="message")
+    body = Column(Text, nullable=False)
+    internal = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+class CustomerReport(Base):
+    """A customer's report of a product or seller for admin review."""
+
+    __tablename__ = "customer_reports"
+    __table_args__ = (
+        CheckConstraint("target_type IN ('product', 'seller')", name="ck_customer_reports_target"),
+        CheckConstraint(
+            "status IN ('open', 'dismissed', 'action_taken')", name="ck_customer_reports_status"
+        ),
+        CheckConstraint(
+            "(target_type = 'product' AND product_id IS NOT NULL) OR target_type = 'seller'",
+            name="ck_customer_reports_product",
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    reporter_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    target_type = Column(String(20), nullable=False)
+    product_id = Column(UUID, ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True)
+    seller_id = Column(UUID, ForeignKey("store_profiles.id"), nullable=False, index=True)
+    reason_code = Column(String(30), nullable=False)
+    details = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="open", server_default="open")
+    admin_note = Column(Text, nullable=True)
+    resolved_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    resolved_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+
+
+# One open report per customer per product / seller (product_id is NULL for
+# seller reports, so it is compared through COALESCE).
+Index(
+    "uq_customer_report_open",
+    CustomerReport.reporter_user_id,
+    CustomerReport.target_type,
+    CustomerReport.seller_id,
+    func.coalesce(CustomerReport.product_id, text("'00000000-0000-0000-0000-000000000000'::uuid")),
+    unique=True,
+    postgresql_where=text("status = 'open'"),
+)
+
+
+class CaseEvidence(Base):
+    """A private file attached to a dispute or a customer report.
+
+    Stored outside any static mount; streamed only after an access check.
+    """
+
+    __tablename__ = "case_evidence"
+    __table_args__ = (
+        CheckConstraint(
+            "(dispute_id IS NOT NULL) <> (report_id IS NOT NULL)", name="ck_case_evidence_one_case"
+        ),
+        CheckConstraint(
+            "uploader_role IN ('customer', 'seller', 'admin')", name="ck_case_evidence_role"
+        ),
+    )
+
+    id = Column(UUID, primary_key=True, default=func.gen_random_uuid())
+    dispute_id = Column(UUID, ForeignKey("disputes.id", ondelete="CASCADE"), nullable=True, index=True)
+    report_id = Column(UUID, ForeignKey("customer_reports.id", ondelete="CASCADE"), nullable=True, index=True)
+    uploaded_by_user_id = Column(UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    uploader_role = Column(String(20), nullable=False)
+    storage_key = Column(String(255), nullable=False)
+    content_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    original_filename = Column(String(255), nullable=False)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())

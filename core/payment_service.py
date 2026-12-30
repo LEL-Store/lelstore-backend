@@ -18,6 +18,7 @@ from core.email_service import _ref
 from core.redis_client import redis_client
 from core.system_settings_service import system_settings_service
 from core.order_installment_service import order_installment_service
+from core.fulfillment_service import fulfillment_service
 from core.payment_validation import (
     ORDER_PAYABLE_STATUSES,
     money,
@@ -293,9 +294,16 @@ class PaymentService:
         if order:
             order.payment_reference = reference
             order.status = "processing"
-            db.query(OrderItem).filter(OrderItem.order_id == order_id).update(
-                {"status": "processing"}, synchronize_session=False
-            )
+            # Only lines that have not moved past pending are touched; a
+            # repeated initiation must never pull fulfilled items backwards.
+            db.query(OrderItem).filter(
+                OrderItem.order_id == order_id,
+                OrderItem.status == "pending",
+            ).update({"status": "processing"}, synchronize_session=False)
+            # Keep the fulfilment groups aligned with the order/item status so
+            # Seller Orders and the order rollup never disagree while payment
+            # is still being confirmed (card/transfer initiation).
+            fulfillment_service.sync_group_status(db, order.id, "processing")
 
     def _provider_meta(self, user_id: str, category: str, order_id: Optional[str], agreement_id: Optional[str], metadata: Optional[Dict]) -> Dict[str, Any]:
         return {
@@ -709,6 +717,22 @@ class PaymentService:
             logger.error(f"Flutterwave verification error for {tx_ref}: {e}")
             return {"status": "error", "message": str(e), "completed": False}
 
+        # The local dev mock cannot know the payment being verified, so its
+        # response uses placeholder tx_ref="MOCK"/amount=0 values. Reconcile
+        # those with the stored ledger so local checkouts can complete, while
+        # keeping the strict match check below for real/monkeypatched provider
+        # responses (which never carry the _mock_provider marker).
+        if flw_res.get("_mock_provider") and payment is not None:
+            mock_data = dict(flw_res.get("data") or {})
+            mock_data.update({
+                "tx_ref": payment.reference,
+                "amount": float(payment.amount),
+                "charged_amount": float(payment.amount),
+                "currency": "NGN",
+            })
+            flw_res = {k: v for k, v in flw_res.items() if k != "_mock_provider"}
+            flw_res["data"] = mock_data
+
         if not flw_res.get("status"):
             return {**flw_res, "completed": False}
 
@@ -927,6 +951,9 @@ class PaymentService:
                     else:
                         # Order stays processing while a balance remains.
                         order.status = "processing"
+                        fulfillment_service.sync_group_status(
+                            db, payment.order_id, "processing"
+                        )
                         create_notification(db, {
                             "user_id": str(payment.buyer_id),
                             "type": "installment_paid",
@@ -1302,6 +1329,30 @@ class PaymentService:
             if refund_res.get("status"):
                 payment.status = "refunded"
                 payment.transaction_metadata = {**(payment.transaction_metadata or {}), "refund_reason": reason, "refunded_by": str(admin_id), "refund_data": refund_res.get("data")}
+                # Phase 9: once nothing paid remains on the order, reverse the
+                # sellers' earnings. Partial cases are left for an admin
+                # adjustment rather than guessed.
+                if payment.order_id:
+                    db.flush()
+                    still_paid = db.query(Payment.id).filter(
+                        Payment.order_id == payment.order_id,
+                        Payment.status == "completed",
+                    ).first()
+                    if still_paid is None:
+                        from core.group_refund_service import group_refund_service
+
+                        # The provider has already refunded: a ledger problem
+                        # must never roll back the recorded refund itself.
+                        try:
+                            with db.begin_nested():
+                                group_refund_service.record_full_order_refund(
+                                    db, payment.order_id, admin_id, reason
+                                )
+                        except Exception:
+                            logger.exception(
+                                f"Seller ledger reversal failed for refunded order {payment.order_id}; "
+                                "record an adjustment"
+                            )
                 # Persist refund state before the best-effort notification so a
                 # notification failure can never lose a completed Flutterwave refund.
                 try:

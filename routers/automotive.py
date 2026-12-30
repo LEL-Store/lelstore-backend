@@ -30,7 +30,7 @@ def update_car_unit(
     """Update a physical car unit (Admin only)"""
     system_settings_service.require_verified_email_for_user(db, current_user["id"], "update a car unit")
 
-    unit = automotive_service.update_car_unit(db, unit_id, get_store_id(db), body)
+    unit = automotive_service.update_car_unit(db, unit_id, None, body)
     return {
         "success": True,
         "message": "Car unit updated successfully",
@@ -45,7 +45,7 @@ def delete_car_unit(
     current_user: dict = Depends(role_required(["admin"]))
 ):
     """Delete a physical car unit (Admin only)"""
-    automotive_service.delete_car_unit(db, unit_id, get_store_id(db))
+    automotive_service.delete_car_unit(db, unit_id, None)
     return {
         "success": True,
         "message": "Car unit deleted successfully"
@@ -58,7 +58,7 @@ def delete_car_listing(
     current_user: dict = Depends(role_required(["admin"]))
 ):
     """Delete a car listing (Admin only)"""
-    automotive_service.delete_car(db, car_id, get_store_id(db))
+    automotive_service.delete_car(db, car_id, None)
     return {
         "success": True,
         "message": "Car listing deleted successfully"
@@ -135,7 +135,7 @@ def update_car_listing(
 ):
     """Update car listing (Admin only)"""
     system_settings_service.require_verified_email_for_user(db, current_user["id"], "update a car listing")
-    car = automotive_service.update_car(db, car_id, get_store_id(db), body)
+    car = automotive_service.update_car(db, car_id, None, body)
     return {
         "success": True,
         "message": "Car listing updated successfully",
@@ -152,7 +152,7 @@ def add_car_units(
 ):
     """Add more physical units to an existing car listing (Admin only)"""
     system_settings_service.require_verified_email_for_user(db, current_user["id"], "add car units")
-    new_units = automotive_service.add_units_to_listing(db, car_id, get_store_id(db), units)
+    new_units = automotive_service.add_units_to_listing(db, car_id, None, units)
     return {
         "success": True,
         "message": "Units added successfully",

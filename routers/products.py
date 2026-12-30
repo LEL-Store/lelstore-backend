@@ -9,6 +9,7 @@ from schemas.products import ProductCreate, ProductResponse, ProductUpdate
 from typing import Optional
 from core.logging_config import get_logger, log_error
 from core.system_settings_service import system_settings_service
+from core.fulfillment_service import fulfillment_service
 from core import product_cache
 
 # Get logger for products routes
@@ -249,6 +250,10 @@ async def add_product(payload: ProductCreate, user=Depends(role_required(["admin
 async def get_product_by_id(product_id: str, db: Session = Depends(get_db)):
     cached = await product_cache.get_detail(product_id)
     if cached is not None:
+        views = product_service.increment_views(db, product_id)
+        if views:
+            cached = {**cached, "data": {**cached.get("data", {}), "views_count": views}}
+            await product_cache.set_detail(product_id, cached)
         return cached
     product = product_service.get_product_by_id(db=db, product_id=product_id)
     if not product:
@@ -256,10 +261,13 @@ async def get_product_by_id(product_id: str, db: Session = Depends(get_db)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Product not found"
         )
+    views = product_service.increment_views(db, product.id)
+    data = ProductResponse.with_discount(product).model_dump(mode="json")
+    data["views_count"] = views or (product.views_count or 0) + 1
     response = {
         "success": True,
         "message": "Product fetched successfully",
-        "data": ProductResponse.with_discount(product).model_dump(mode="json")
+        "data": data,
     }
     await product_cache.set_detail(product_id, response)
     return response
@@ -336,18 +344,12 @@ async def update_product(
                 detail="You already have a product with this name"
             )
     
-    # Check if product has pending orders before allowing status change to inactive
+    # Check if product has unpaid/unfulfilled orders before deactivating
     if "status" in update_data and update_data["status"] == "inactive":
-        from core.model import Order, OrderItem
-        pending_orders = db.query(Order).join(OrderItem).filter(
-            OrderItem.product_id == product_id,
-            Order.status.in_(["pending", "processing"])
-        ).first()
-        
-        if pending_orders:
+        if fulfillment_service.product_has_open_orders(db, product_id):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot deactivate product with pending or processing orders"
+                detail="Cannot deactivate product with pending or unfulfilled orders"
             )
     
     try:
@@ -458,17 +460,12 @@ async def delete_product(
             detail="Product not found"
         )
 
-    # Check if product has pending orders (prevent deletion)
-    from core.model import Order, OrderItem
-    pending_orders = db.query(Order).join(OrderItem).filter(
-        OrderItem.product_id == product_id,
-        Order.status.in_(["pending", "processing"])
-    ).first()
-    
-    if pending_orders:
+    # Check if product has unpaid/unfulfilled orders (prevent deletion)
+    from core.model import OrderItem
+    if fulfillment_service.product_has_open_orders(db, product_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot delete product with pending or processing orders"
+            detail="Cannot delete product with pending or unfulfilled orders"
         )
 
     # Check if product has any order history
