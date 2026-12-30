@@ -435,3 +435,80 @@ def test_cart_checkout_and_transfer_flow(client, db, monkeypatch):
         "order_id": order_id, "category": "order", "amount": total, "email": buyer.email,
     })
     assert right.status_code == 200, right.text
+
+    # Local mock Flutterwave verification must complete the pending transfer
+    # using the stored ledger's reference and amount (not the mock's MOCK/0).
+    reference = right.json()["data"]["reference"]
+    verified = client.post("/payments/verify", headers=headers, json={"reference": reference})
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["success"] is True
+
+    payment = db.query(Payment).filter(Payment.reference == reference).one()
+    order = db.query(Order).filter(Order.id == order_id).one()
+    db.refresh(payment)
+    db.refresh(order)
+    assert payment.status == "completed"
+    assert order.status == "paid"
+
+    # A second verify is idempotent.
+    again = client.post("/payments/verify", headers=headers, json={"reference": reference})
+    assert again.status_code == 200, again.text
+
+
+def test_successful_provider_response_with_wrong_ledger_is_rejected(db, monkeypatch):
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    payment = make_payment(db, order, "21500.00")
+
+    def fake_verify(transaction_id):
+        return {
+            "status": "success",
+            "data": {
+                "id": transaction_id,
+                "tx_ref": payment.reference,
+                "amount": 1.00,
+                "currency": "NGN",
+                "status": "successful",
+            },
+        }
+
+    monkeypatch.setattr(payment_service.flw, "verify_transaction", fake_verify)
+
+    result = payment_service.verify_transaction(db, payment.reference)
+
+    assert result["completed"] is False
+    db.refresh(order)
+    db.refresh(payment)
+    assert payment.status == "pending"
+    assert order.status == "processing"
+
+
+def test_verify_route_does_not_report_success_status_on_ledger_mismatch(client, db, monkeypatch):
+    from core.auth import create_access_token
+
+    buyer = make_customer(db)
+    order = make_checked_out_order(db, buyer, make_product(db))
+    payment = make_payment(db, order, "21500.00")
+
+    def fake_verify(transaction_id):
+        return {
+            "status": "success",
+            "data": {
+                "id": transaction_id,
+                "tx_ref": payment.reference,
+                "amount": 1.00,
+                "currency": "NGN",
+                "status": "successful",
+            },
+        }
+
+    monkeypatch.setattr(payment_service.flw, "verify_transaction", fake_verify)
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': str(buyer.id), 'role': 'customer'})}"}
+
+    response = client.post("/payments/verify", headers=headers, json={"reference": payment.reference})
+
+    assert response.status_code == 402, response.text
+    body = response.json()
+    detail = body.get("detail") or body.get("message") or ""
+    assert "Payment status: successful" not in detail
+    assert "matched" in detail.lower()

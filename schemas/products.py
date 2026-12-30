@@ -74,6 +74,19 @@ class CategoryResponse(BaseModel):
         from_attributes = True
 
 
+class ProductSellerResponse(BaseModel):
+    """Public, safe identity of the store behind a product listing."""
+
+    id: UUID
+    business_name: str
+    store_city: Optional[str] = None
+    seller_type: Optional[str] = None
+    is_main_store: bool = False
+
+    class Config:
+        from_attributes = True
+
+
 class ProductResponse(BaseModel):
     id: UUID
     name: str
@@ -100,6 +113,7 @@ class ProductResponse(BaseModel):
     updated_at: datetime
     category: CategoryResponse
     images: Optional[List[AssetImageResponse]] = []
+    seller: Optional[ProductSellerResponse] = None
 
     @classmethod
     def with_discount(cls, product) -> "ProductResponse":

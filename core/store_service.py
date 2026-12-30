@@ -108,6 +108,20 @@ def require_onboarded_active_seller(
     return seller
 
 
+def require_sellable_seller_account(db: Session, user_id) -> StoreProfile:
+    """Return an active, KYC-approved, onboarded seller account for writes."""
+    seller = require_seller_account(db, user_id, active_only=True)
+    if seller.kyc_status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your seller verification must be approved first",
+        )
+    seller_onboarding_service.require_complete(
+        seller, action="manage orders"
+    )
+    return seller
+
+
 def require_sellable_seller(
     seller: StoreProfile = Depends(require_active_seller),
 ) -> StoreProfile:

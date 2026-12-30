@@ -83,6 +83,64 @@ class FulfillmentGroupResponse(BaseModel):
         from_attributes = True
 
 
+# ---------------- SELLER ORDERS (customer-safe read) -----------------
+class SellerOrderEventOut(BaseModel):
+    """One durable status event for a Seller Order, safe for the customer."""
+
+    status: str
+    note: Optional[str] = None
+    actor_role: Optional[str] = None
+    created_at: datetime
+
+
+class SellerOrderItemOut(BaseModel):
+    id: UUID4
+    product_id: UUID4
+    name: str
+    image_url: Optional[str] = None
+    quantity: int
+    unit_price: float
+    line_total: float
+    status: str
+
+
+class SellerOrderRefundOut(BaseModel):
+    status: str
+    amount: float
+
+
+class SellerOrderOut(BaseModel):
+    """A customer-facing view of one Seller Order within their Order."""
+
+    id: UUID4
+    order_id: UUID4
+    seller_id: UUID4
+    seller_name: Optional[str] = None
+    seller_city: Optional[str] = None
+    is_main_store: bool = False
+    subtotal: float
+    delivery_fee: float
+    delivery_policy: str
+    delivery_state: Optional[str] = None
+    status: str
+    carrier: Optional[str] = None
+    tracking_number: Optional[str] = None
+    cancellation_reason: Optional[str] = None
+    receipt_confirmed: bool = False
+    created_at: datetime
+    updated_at: datetime
+    items: List[SellerOrderItemOut] = []
+    events: List[SellerOrderEventOut] = []
+    refund: Optional[SellerOrderRefundOut] = None
+
+
+class SellerOrdersResponse(BaseModel):
+    success: bool
+    message: str
+    data: List[SellerOrderOut]
+
+
+
 # ---------------- ORDER INSTALLMENTS -----------------
 class OrderInstallmentSummary(BaseModel):
     is_installment: bool = False

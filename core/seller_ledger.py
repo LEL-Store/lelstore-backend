@@ -18,6 +18,7 @@ Balances are never stored: they are sums of immutable ledger entries.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -38,6 +39,8 @@ from core.model import (
     SystemSettings,
 )
 from core.payment_validation import money
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HOLD_DAYS = 7
 DEFAULT_MIN_PAYOUT = Decimal("1000.00")
@@ -263,7 +266,9 @@ class SettlementService:
                 "Receipt can be confirmed once the seller has shipped the items",
             )
 
+        delivered_now = False
         if group.status == "shipped":
+            delivered_now = True
             group.status = "delivered"
             for item in group.items or []:
                 if item.status not in ("cancelled", "delivered"):
@@ -274,6 +279,48 @@ class SettlementService:
                 actor_role=by, actor_user_id=user_id,
             )
             seller_order_service._recompute_order_status(db, group.order)
+
+        # The buyer hears about a delivery confirmed on their behalf, and when
+        # their own confirmation is what moved the group to delivered. A buyer
+        # confirming a group the seller already marked delivered is not sent a
+        # duplicate "delivered" notice.
+        if by == "admin" or delivered_now:
+            from core.notification_utils import send_order_notification
+
+            order_number = str(group.order_id)[:8].upper()
+            if by == "admin":
+                message = (
+                    f"LEL Store confirmed delivery of your items for order "
+                    f"#{order_number}."
+                )
+            else:
+                message = (
+                    f"Your items for order #{order_number} have been delivered. "
+                    "Thanks for confirming."
+                )
+            try:
+                send_order_notification(
+                    db=db,
+                    user_id=str(group.order.buyer_id),
+                    order_id=str(group.order_id),
+                    status="delivered",
+                    message=message,
+                    is_seller=False,
+                    order_data={
+                        "order_id": str(group.order_id),
+                        "fulfillment_group_id": str(group.id),
+                        "seller_id": str(group.seller_id),
+                        "status": "delivered",
+                        "actor_role": by,
+                    },
+                    preference_group="order_updates",
+                )
+            except Exception as exc:  # notifications must never fail the action
+                logger.warning(
+                    "Failed to queue buyer delivery notice for group %s: %s",
+                    group.id,
+                    exc,
+                )
 
         hold_days, _ = finance_settings(db)
         now = _now()

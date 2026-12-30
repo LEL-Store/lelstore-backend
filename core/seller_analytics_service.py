@@ -268,11 +268,9 @@ class SellerAnalyticsService:
         rows = (
             db.query(Product.id, Product.name, Product.views_count)
             .filter(Product.seller_id == seller_id)
-            .order_by(Product.views_count.desc(), Product.name.asc())
-            .limit(limit)
             .all()
         )
-        return [
+        performance = [
             {
                 "product_id": pid,
                 "name": name or "Deleted product",
@@ -281,6 +279,15 @@ class SellerAnalyticsService:
             }
             for pid, name, views in rows
         ]
+        # Listings that sold in the range come first, then the most viewed.
+        performance.sort(
+            key=lambda item: (
+                -item["units_sold"],
+                -item["views"],
+                item["name"].lower(),
+            )
+        )
+        return performance[:limit] if limit else performance
 
     # ---------------------------------------------------------------- analytics
     def analytics(self, db: Session, seller_id, *, preset: Optional[str] = None, start: Optional[date] = None,
@@ -533,15 +540,17 @@ class SellerAnalyticsService:
             .order_by(OrderCommissionSnapshot.created_at.desc()).limit(ACTIVITY_N).all()
         ):
             events.append({"type": "order_paid", "at": _utc(s.created_at), "order_id": s.order_id,
+                           "group_id": s.group_id,
                            "message": f"New paid order #{str(s.order_id)[:8].upper()} (₦{money(s.base_amount):,.2f})"})
-        for e, order_id in (
-            db.query(OrderFulfillmentEvent, OrderFulfillmentGroup.order_id)
+        for e, order_id, group_id in (
+            db.query(OrderFulfillmentEvent, OrderFulfillmentGroup.order_id, OrderFulfillmentGroup.id)
             .join(OrderFulfillmentGroup, OrderFulfillmentGroup.id == OrderFulfillmentEvent.group_id)
             .filter(OrderFulfillmentGroup.seller_id == seller_id,
                     OrderFulfillmentEvent.status.in_(("delivered", "cancelled")))
             .order_by(OrderFulfillmentEvent.created_at.desc()).limit(ACTIVITY_N).all()
         ):
             events.append({"type": f"order_{e.status}", "at": _utc(e.created_at), "order_id": order_id,
+                           "group_id": group_id,
                            "message": f"Order #{str(order_id)[:8].upper()} {e.status}"})
         for p in (
             db.query(SellerPayout).filter(SellerPayout.seller_id == seller_id,

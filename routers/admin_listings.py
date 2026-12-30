@@ -217,19 +217,12 @@ async def moderate_listing(
             )
         seller_id = product.seller_id
         if body.action == "remove":
-            pending = (
-                db.query(Order)
-                .join(OrderItem)
-                .filter(
-                    OrderItem.product_id == product.id,
-                    Order.status.in_(["pending", "processing"]),
-                )
-                .first()
-            )
-            if pending:
+            from core.fulfillment_service import fulfillment_service
+
+            if fulfillment_service.product_has_open_orders(db, product.id):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="This product has pending orders and cannot be removed",
+                    detail="This product has open orders and cannot be removed",
                 )
             product_service.delete_product(db=db, product_id=product.id)
             new_status = "removed"

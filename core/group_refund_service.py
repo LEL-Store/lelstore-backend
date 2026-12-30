@@ -133,6 +133,11 @@ class GroupRefundService:
         if error:
             refund.status = "failed"
             refund.failure_reason = error
+            from core.seller_notifications import defer, refund_decided
+
+            defer(db, refund_decided, refund.id)
+            self._notify_buyer(db, refund, status="failed")
+            defer(db, _notify_admins_refund_failed, refund.id)
             db.commit()
             return refund
 
@@ -145,8 +150,8 @@ class GroupRefundService:
         from core.seller_notifications import defer, refund_decided
 
         defer(db, refund_decided, refund.id)
+        self._notify_buyer(db, refund, status="completed")
         db.commit()
-        self._notify_buyer(db, refund)
         if dispute is not None:
             seller_dispute_service.notify_resolved(db, dispute)
         return refund
@@ -174,6 +179,7 @@ class GroupRefundService:
         from core.seller_notifications import defer, refund_decided
 
         defer(db, refund_decided, refund.id)
+        self._notify_buyer(db, refund, status="rejected")
         db.commit()
         return refund
 
@@ -251,27 +257,85 @@ class GroupRefundService:
             count += 1
         return count
 
-    def _notify_buyer(self, db: Session, refund: OrderGroupRefund) -> None:
-        from core.notifications_service import create_notification
+    def _notify_buyer(
+        self, db: Session, refund: OrderGroupRefund, *, status: str = "completed"
+    ) -> None:
+        """Queue the buyer's refund outcome notice for after commit."""
+        from core.notifications_service import notify_after_commit
 
         order = db.query(Order).filter(Order.id == refund.order_id).first()
         if order is None:
             return
+        order_ref = str(order.id)[:8].upper()
+        amount = f"₦{money(refund.amount):,.2f}"
+        if status == "completed":
+            title = "Refund sent"
+            message = f"{amount} for order #{order_ref} is on its way back to you."
+        elif status == "failed":
+            title = "Refund failed"
+            message = (
+                f"We could not send your {amount} refund for order #{order_ref} "
+                "yet. LEL Store is reviewing it and will follow up."
+            )
+        elif status == "rejected":
+            title = "Refund request declined"
+            reason = (refund.failure_reason or "No reason provided").strip()
+            message = f"The refund request for order #{order_ref} was declined: {reason}"
+        else:
+            return
         try:
-            create_notification(db, {
-                "user_id": str(order.buyer_id),
-                "type": "payment_refunded",
-                "title": "Refund sent",
-                "message": (
-                    f"₦{money(refund.amount):,.2f} for order #{str(order.id)[:8].upper()} "
-                    "is on its way back to you."
-                ),
-                "channels": ["in_app", "email"],
-                "data": {"order_id": str(order.id), "refund_id": str(refund.id), "amount": float(refund.amount)},
-            })
+            notify_after_commit(
+                db,
+                {
+                    "user_id": str(order.buyer_id),
+                    "type": "payment_refunded",
+                    "title": title,
+                    "message": message,
+                    "channels": ["in_app", "email"],
+                    "data": {
+                        "order_id": str(order.id),
+                        "refund_id": str(refund.id),
+                        "amount": float(refund.amount),
+                        "status": status,
+                        "reason": refund.failure_reason,
+                    },
+                },
+            )
         except Exception:
             logger.exception("Non-fatal: refund notification failed")
-            db.rollback()
+
+
+def _notify_admins_refund_failed(db: Session, refund_id) -> None:
+    """Post-commit admin alert when the provider could not send a refund."""
+    from core.system_settings_service import system_settings_service
+
+    refund = (
+        db.query(OrderGroupRefund).filter(OrderGroupRefund.id == refund_id).first()
+    )
+    if refund is None:
+        return
+    order_ref = str(refund.order_id)[:8].upper()
+    try:
+        system_settings_service.notify_admins(
+            db=db,
+            event_key="system_alert",
+            priority="high",
+            title="Refund failed",
+            message=(
+                f"The ₦{money(refund.amount):,.2f} refund for order #{order_ref} "
+                f"could not be sent: {refund.failure_reason or 'provider error'}. "
+                "Review it in Refunds."
+            ),
+            data={
+                "refund_id": str(refund.id),
+                "order_id": str(refund.order_id),
+                "group_id": str(refund.group_id) if refund.group_id else None,
+                "seller_id": str(refund.seller_id),
+                "reason": refund.failure_reason,
+            },
+        )
+    except Exception:
+        logger.exception("Non-fatal: admin refund failure notification failed")
 
 
 group_refund_service = GroupRefundService()

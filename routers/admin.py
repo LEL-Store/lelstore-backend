@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, desc, or_
+from sqlalchemy import func, desc, or_, and_
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime, timedelta
@@ -16,6 +16,7 @@ from core.model import (
     StoreProfile,
     Product,
     Order,
+    OrderFulfillmentGroup,
     OrderItem,
     Category,
     Payment,
@@ -206,14 +207,22 @@ async def get_admin_dashboard_stats(
             db.query(Order).filter(Order.status == ORDER_STATUS_PROCESSING).count()
         )
         paid_orders = db.query(Order).filter(Order.status == ORDER_STATUS_PAID).count()
+        # Multi-vendor orders roll up to partially_* statuses; fold them into
+        # the stage cards so they never disappear from admin counts.
         shipped_orders = (
-            db.query(Order).filter(Order.status == ORDER_STATUS_SHIPPED).count()
+            db.query(Order)
+            .filter(Order.status.in_([ORDER_STATUS_SHIPPED, "partially_shipped"]))
+            .count()
         )
         delivered_orders = (
-            db.query(Order).filter(Order.status == ORDER_STATUS_DELIVERED).count()
+            db.query(Order)
+            .filter(Order.status.in_([ORDER_STATUS_DELIVERED, "partially_delivered"]))
+            .count()
         )
         cancelled_orders = (
-            db.query(Order).filter(Order.status == ORDER_STATUS_CANCELLED).count()
+            db.query(Order)
+            .filter(Order.status.in_([ORDER_STATUS_CANCELLED, "partially_cancelled"]))
+            .count()
         )
 
         total_payments = db.query(Payment).filter(Payment.status == "completed").count()
@@ -355,7 +364,16 @@ async def get_admin_dashboard_stats(
             funnel_rows = funnel_q.group_by(Order.status).all()
             funnel_breakdown = {s: int(c) for s, c in funnel_rows}
             funnel_total = sum(funnel_breakdown.values())
-            converted = sum(funnel_breakdown.get(s, 0) for s in ("paid", "shipped", "delivered"))
+            converted = sum(
+                funnel_breakdown.get(s, 0)
+                for s in (
+                    "paid",
+                    "shipped",
+                    "partially_shipped",
+                    "delivered",
+                    "partially_delivered",
+                )
+            )
             funnel = {
                 "breakdown": funnel_breakdown,
                 "total": funnel_total,
@@ -870,9 +888,27 @@ async def get_admin_orders(
             )
         )
 
-        # Apply filters
+        # Apply filters. `status` accepts a single legacy value, a
+        # comma-separated list (e.g. "delivered,partially_delivered") or the
+        # special "needs_fulfilment" bucket.
         if status:
-            query = query.filter(Order.status == status)
+            requested = [s.strip() for s in status.split(",") if s.strip()]
+            if "needs_fulfilment" in requested:
+                query = query.filter(
+                    or_(
+                        Order.fulfillment_groups.any(
+                            OrderFulfillmentGroup.status.in_(
+                                ("paid", "processing", "shipped")
+                            )
+                        ),
+                        and_(
+                            ~Order.fulfillment_groups.any(),
+                            Order.status.in_(("processing", "paid", "shipped")),
+                        ),
+                    )
+                )
+            elif requested:
+                query = query.filter(Order.status.in_(requested))
 
         if buyer_id:
             query = query.filter(Order.buyer_id == buyer_id)

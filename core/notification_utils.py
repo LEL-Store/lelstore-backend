@@ -16,7 +16,9 @@ def send_notification_async(
     data: Optional[Dict[str, Any]] = None,
     priority: str = "medium",
     channels: Optional[List[str]] = None,
-    skip_email: bool = False
+    skip_email: bool = False,
+    preference_group: Optional[str] = None,
+    critical: bool = False,
 ) -> Optional[str]:
     """
     Send a notification asynchronously using Celery
@@ -45,7 +47,9 @@ def send_notification_async(
             data=data,
             priority=priority,
             channels=channels or ["in_app", "email"],
-            skip_email=skip_email
+            skip_email=skip_email,
+            preference_group=preference_group,
+            critical=critical,
         )
         
         logger.info(f"Queued notification task {task.id} for user {user_id}, type {notification_type}")
@@ -62,21 +66,18 @@ def send_order_notification(
     message: str,
     is_seller: bool = False,
     order_data: Optional[Dict[str, Any]] = None,
-    skip_email: bool = False
+    skip_email: bool = False,
+    db=None,
+    preference_group: Optional[str] = None,
+    critical: bool = False,
+    title: Optional[str] = None,
 ) -> Optional[str]:
-    """
-    Send order-related notification
-    
-    Args:
-        user_id: User ID to send notification to
-        order_id: Order ID
-        status: Order status (processing, shipped, delivered, etc.)
-        message: Notification message
-        is_seller: Whether this is a seller notification
-        order_data: Additional order data
-    
-    Returns:
-        str: Task ID if successful, None if failed
+    """Send an order-related notification.
+
+    When ``db`` is provided the notification is created in-app (and email /
+    push queued) once the caller's transaction commits — the same reliable
+    path used by seller/refund/payout notices. Without ``db`` this falls back
+    to the legacy Celery task for compatibility.
     """
     # Map status to notification type
     status_to_notification = {
@@ -88,20 +89,42 @@ def send_order_notification(
     }
     
     notification_type = status_to_notification.get(status, "order_processing")
-    title = f"Your Items {status.title()}" if is_seller else f"Order Items {status.title()}"
+    title = title or (f"Your Items {status.title()}" if is_seller else f"Order Items {status.title()}")
     
     # Set priority based on status
     priority = "high" if status in ["shipped", "delivered", "cancelled"] else "medium"
-    
+    data = dict(order_data or {})
+    data.setdefault("order_id", str(order_id))
+
+    payload = {
+        "user_id": user_id,
+        "type": notification_type,
+        "title": title,
+        "message": message,
+        "data": data,
+        "priority": priority,
+        "channels": ["in_app", "email"],
+        "skip_email": skip_email,
+        "preference_group": preference_group,
+        "critical": critical,
+    }
+    if db is not None:
+        from core.notifications_service import notify_after_commit
+
+        notify_after_commit(db, payload)
+        return None
+
     return send_notification_async(
         user_id=user_id,
         notification_type=notification_type,
         title=title,
         message=message,
-        data=order_data,
+        data=data,
         priority=priority,
         channels=["in_app", "email"],
-        skip_email=skip_email
+        skip_email=skip_email,
+        preference_group=preference_group,
+        critical=critical,
     )
 
 

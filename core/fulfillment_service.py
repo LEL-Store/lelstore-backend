@@ -10,6 +10,7 @@ delivery from the main store and does not let sellers use main-store free
 delivery. Main-store lines keep using `core.delivery_service`.
 """
 
+from datetime import datetime
 from decimal import Decimal
 from typing import Dict, Iterable, List, Optional
 from uuid import UUID
@@ -54,6 +55,30 @@ class FulfillmentService:
         return (
             seller.account_status == "active"
             and seller.kyc_status == "approved"
+        )
+
+    def product_has_open_orders(self, db: Session, product_id) -> bool:
+        """True when an order line for this product is still owed to a buyer.
+
+        The legacy guards only checked ``Order.status in (pending, processing)``,
+        which let paid/partially fulfilled orders slip through and allowed a
+        listing to be removed while its items were still unfulfilled. Item
+        status is kept in sync with each fulfilment group, so checking the item
+        (and ignoring a fully cancelled parent order) covers both legacy orders
+        and multi-seller orders with partial fulfilment.
+        """
+        return (
+            db.query(OrderItem.id)
+            .join(Order, Order.id == OrderItem.order_id)
+            .filter(
+                OrderItem.product_id == product_id,
+                Order.status != "cancelled",
+                OrderItem.status.in_(
+                    ("pending", "processing", "paid", "shipped")
+                ),
+            )
+            .first()
+            is not None
         )
 
     def assert_product_sellable(self, product) -> None:
@@ -205,6 +230,7 @@ class FulfillmentService:
                     status="pending",
                     actor_role="system",
                     note="Fulfilment group created at checkout",
+                    created_at=datetime.utcnow(),
                 )
             )
             new_groups.append(group)
@@ -320,6 +346,7 @@ class FulfillmentService:
                             status=new_status,
                             actor_role="system",
                             note="Status synchronized with the order/payment",
+                            created_at=datetime.utcnow(),
                         )
                     )
                     updated += 1

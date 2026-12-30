@@ -294,9 +294,16 @@ class PaymentService:
         if order:
             order.payment_reference = reference
             order.status = "processing"
-            db.query(OrderItem).filter(OrderItem.order_id == order_id).update(
-                {"status": "processing"}, synchronize_session=False
-            )
+            # Only lines that have not moved past pending are touched; a
+            # repeated initiation must never pull fulfilled items backwards.
+            db.query(OrderItem).filter(
+                OrderItem.order_id == order_id,
+                OrderItem.status == "pending",
+            ).update({"status": "processing"}, synchronize_session=False)
+            # Keep the fulfilment groups aligned with the order/item status so
+            # Seller Orders and the order rollup never disagree while payment
+            # is still being confirmed (card/transfer initiation).
+            fulfillment_service.sync_group_status(db, order.id, "processing")
 
     def _provider_meta(self, user_id: str, category: str, order_id: Optional[str], agreement_id: Optional[str], metadata: Optional[Dict]) -> Dict[str, Any]:
         return {
@@ -709,6 +716,22 @@ class PaymentService:
         except Exception as e:
             logger.error(f"Flutterwave verification error for {tx_ref}: {e}")
             return {"status": "error", "message": str(e), "completed": False}
+
+        # The local dev mock cannot know the payment being verified, so its
+        # response uses placeholder tx_ref="MOCK"/amount=0 values. Reconcile
+        # those with the stored ledger so local checkouts can complete, while
+        # keeping the strict match check below for real/monkeypatched provider
+        # responses (which never carry the _mock_provider marker).
+        if flw_res.get("_mock_provider") and payment is not None:
+            mock_data = dict(flw_res.get("data") or {})
+            mock_data.update({
+                "tx_ref": payment.reference,
+                "amount": float(payment.amount),
+                "charged_amount": float(payment.amount),
+                "currency": "NGN",
+            })
+            flw_res = {k: v for k, v in flw_res.items() if k != "_mock_provider"}
+            flw_res["data"] = mock_data
 
         if not flw_res.get("status"):
             return {**flw_res, "completed": False}

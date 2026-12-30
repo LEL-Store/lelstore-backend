@@ -49,6 +49,45 @@ def encrypt_payload(encryption_key: str, payload: Dict[str, Any]) -> str:
     return base64.b64encode(cipher.encrypt(raw.encode("utf-8"))).decode("utf-8")
 
 
+# Used only when Flutterwave keys are not configured (development and tests).
+# Codes follow the CBN/NIBSS bank codes accepted by Flutterwave.
+NIGERIAN_BANKS: List[Dict[str, str]] = [
+    {"code": "044", "name": "Access Bank"},
+    {"code": "023", "name": "Citibank Nigeria"},
+    {"code": "050", "name": "Ecobank Nigeria"},
+    {"code": "51318", "name": "FairMoney Microfinance Bank"},
+    {"code": "070", "name": "Fidelity Bank"},
+    {"code": "011", "name": "First Bank of Nigeria"},
+    {"code": "214", "name": "First City Monument Bank"},
+    {"code": "103", "name": "Globus Bank"},
+    {"code": "058", "name": "Guaranty Trust Bank"},
+    {"code": "030", "name": "Heritage Bank"},
+    {"code": "301", "name": "Jaiz Bank"},
+    {"code": "082", "name": "Keystone Bank"},
+    {"code": "50211", "name": "Kuda Bank"},
+    {"code": "303", "name": "Lotus Bank"},
+    {"code": "50515", "name": "Moniepoint Microfinance Bank"},
+    {"code": "999992", "name": "OPay"},
+    {"code": "999991", "name": "PalmPay"},
+    {"code": "104", "name": "Parallex Bank"},
+    {"code": "076", "name": "Polaris Bank"},
+    {"code": "105", "name": "PremiumTrust Bank"},
+    {"code": "101", "name": "Providus Bank"},
+    {"code": "106", "name": "Signature Bank"},
+    {"code": "221", "name": "Stanbic IBTC Bank"},
+    {"code": "068", "name": "Standard Chartered Bank"},
+    {"code": "232", "name": "Sterling Bank"},
+    {"code": "100", "name": "SunTrust Bank"},
+    {"code": "302", "name": "TAJ Bank"},
+    {"code": "102", "name": "Titan Trust Bank"},
+    {"code": "032", "name": "Union Bank of Nigeria"},
+    {"code": "033", "name": "United Bank for Africa"},
+    {"code": "215", "name": "Unity Bank"},
+    {"code": "035", "name": "Wema Bank"},
+    {"code": "057", "name": "Zenith Bank"},
+]
+
+
 class FlutterwaveService:
     """Flutterwave **v3 Direct API** client (no hosted links, no Inline modal).
 
@@ -245,6 +284,11 @@ class FlutterwaveService:
             return {
                 "status": "success",
                 "message": "Transaction fetched successfully",
+                # Tells payment_service this came from the local mock provider,
+                # so it can substitute the stored payment's ledger values. Real
+                # provider responses never carry this marker and are still
+                # checked strictly against the ledger.
+                "_mock_provider": True,
                 "data": {"id": transaction_id, "tx_ref": "MOCK", "flw_ref": f"MOCKFLW-{transaction_id}", "amount": 0, "currency": "NGN", "charged_amount": 0, "status": "successful", "payment_type": "card",
                          "card": {"first_6digits": "553188", "last_4digits": "2950", "issuer": "MASTERCARD", "country": "NG", "type": "MASTERCARD", "expiry": "09/32"},
                          "customer": {"email": "mock@example.com", "name": "Mock", "phone_number": None}},
@@ -347,13 +391,18 @@ class FlutterwaveService:
 
     def list_banks(self, country: str = "NG") -> List[Dict[str, Any]]:
         if self._mock("banks"):
-            return [
-                {"code": "044", "name": "Access Bank"},
-                {"code": "058", "name": "Guaranty Trust Bank"},
-                {"code": "057", "name": "Zenith Bank"},
-            ]
+            return [dict(bank) for bank in NIGERIAN_BANKS]
         data = self._get(f"/banks/{country}", "banks")
-        return [{"code": b.get("code"), "name": b.get("name")} for b in data.get("data") or []]
+        seen: set[str] = set()
+        banks: List[Dict[str, Any]] = []
+        for item in data.get("data") or []:
+            code = str(item.get("code") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not code or not name or code in seen:
+                continue
+            seen.add(code)
+            banks.append({"code": code, "name": name})
+        return sorted(banks, key=lambda bank: bank["name"].casefold())
 
     def resolve_account(self, account_number: str, bank_code: str) -> Dict[str, Any]:
         """{"account_number", "account_name"}; raises ValueError if it can't be resolved."""

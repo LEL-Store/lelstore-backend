@@ -129,7 +129,9 @@ def receipt_confirmed(db: Session, settlement_id) -> None:
         title="Receipt confirmed",
         message=f"{who} confirmed order #{_order_no(s.order_id)} was received. "
                 f"Your money for it becomes available on {when}.",
-        data={"order_id": str(s.order_id), "settlement_id": str(s.id),
+        data={"order_id": str(s.order_id),
+              "group_id": str(s.group_id) if s.group_id else None,
+              "settlement_id": str(s.id),
               "available_at": s.available_at.isoformat() if s.available_at else None},
     )
 
@@ -171,16 +173,27 @@ def refund_decided(db: Session, refund_id) -> None:
     if r is None:
         return
     order = _order_no(r.order_id)
+    group_data = {
+        "refund_id": str(r.id),
+        "order_id": str(r.order_id),
+        "group_id": str(r.group_id) if r.group_id else None,
+    }
     if r.status == "completed":
         prefix = "Your refund request was approved. " if r.requested_by_role == "seller" else ""
         send(db, r.seller_id, type="payment_refunded", group="payment_updates", title="Refund sent",
              message=f"{prefix}₦{money(r.amount):,.2f} for order #{order} was refunded to the customer "
                      "and taken from your earnings for it.",
-             data={"refund_id": str(r.id), "order_id": str(r.order_id), "status": r.status})
+             data={**group_data, "status": r.status})
     elif r.status == "rejected" and r.requested_by_role == "seller":
         send(db, r.seller_id, type="payment_refunded", group="payment_updates", title="Refund request declined",
              message=f"Your refund request for order #{order} was declined: {r.failure_reason}",
-             data={"refund_id": str(r.id), "order_id": str(r.order_id), "status": r.status})
+             data={**group_data, "status": r.status})
+    elif r.status == "failed":
+        send(db, r.seller_id, type="payment_refunded", group="payment_updates", title="Refund failed",
+             message=f"The ₦{money(r.amount):,.2f} refund for order #{order} could not be sent automatically. "
+                     "LEL is reviewing it; your earnings have not been reversed.",
+             data={**group_data, "status": r.status,
+                   "reason": r.failure_reason})
 
 
 def payout_account_reviewed(db: Session, account_id) -> None:

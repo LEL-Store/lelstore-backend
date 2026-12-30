@@ -359,6 +359,22 @@ def test_account_name_matching():
     assert not names_match("JOHN DOE", "Ada Gadgets", "Ada Obi")
 
 
+def test_seller_bank_list_includes_major_nigerian_banks(client, db):
+    ctx = _paid_mixed_order(client, db)
+    token = _seller_token(db, ctx["a"])
+    response = client.get("/seller/banks", headers=_auth(token))
+    assert response.status_code == 200, response.text
+    banks = response.json()
+    codes = [bank["code"] for bank in banks]
+    assert len(codes) >= 25
+    assert len(codes) == len(set(codes))
+    by_code = {bank["code"]: bank["name"] for bank in banks}
+    assert by_code["044"] == "Access Bank"
+    assert by_code["058"] == "Guaranty Trust Bank"
+    assert by_code["057"] == "Zenith Bank"
+    assert "50211" in by_code  # Kuda Bank
+
+
 def test_payout_account_needs_password_and_bank_confirmation(client, db, monkeypatch):
     ctx = _paid_mixed_order(client, db)
     a = ctx["a"]

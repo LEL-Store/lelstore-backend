@@ -320,6 +320,24 @@ class PayoutService:
                 "and reconcile this payout; do not approve a new one for the same money."
             )
             db.commit()
+            db.refresh(payout)
+            self._notify_admins(
+                db,
+                "Payout transfer needs review",
+                (
+                    f"Payout {payout.reference} of ₦{payout.net_amount:,.2f} received no "
+                    "clear answer from Flutterwave. Check the dashboard and reconcile it; "
+                    "do not approve another payout for the same money."
+                ),
+                {
+                    "payout_id": str(payout.id),
+                    "seller_id": str(payout.seller_id),
+                    "amount": float(payout.amount),
+                    "status": "processing",
+                    "provider_status": "unknown",
+                },
+            )
+            return payout
         db.refresh(payout)
         return payout
 
@@ -409,6 +427,34 @@ class PayoutService:
         db.commit()
         db.refresh(payout)
         self._notify_seller(db, payout)
+        if outcome in ("failed", "rejected"):
+            seller = db.query(StoreProfile).filter(StoreProfile.id == payout.seller_id).first()
+            seller_name = seller.business_name if seller else "A seller"
+            if outcome == "failed":
+                title = "Payout failed"
+                message = (
+                    f"Payout {payout.reference} of ₦{payout.amount:,.2f} for {seller_name} "
+                    f"failed and was returned to their available balance: "
+                    f"{payout.failure_reason or 'provider error'}"
+                )
+            else:
+                title = "Payout rejected"
+                message = (
+                    f"Payout {payout.reference} of ₦{payout.amount:,.2f} for {seller_name} "
+                    f"was rejected: {payout.failure_reason}"
+                )
+            self._notify_admins(
+                db,
+                title,
+                message,
+                {
+                    "payout_id": str(payout.id),
+                    "seller_id": str(payout.seller_id),
+                    "amount": float(payout.amount),
+                    "status": outcome,
+                    "reason": payout.failure_reason,
+                },
+            )
         return payout
 
     # ---------------- notifications ----------------
@@ -420,7 +466,10 @@ class PayoutService:
             return
         messages = {
             "paid": f"Your payout of ₦{payout.net_amount:,.2f} has been sent to your bank.",
-            "failed": f"Your payout of ₦{payout.amount:,.2f} failed and is back in your available balance.",
+            "failed": (
+                f"Your payout of ₦{payout.amount:,.2f} failed "
+                f"({payout.failure_reason or 'provider error'}) and is back in your available balance."
+            ),
             "rejected": f"Your payout of ₦{payout.amount:,.2f} was declined: {payout.failure_reason}",
         }
         try:

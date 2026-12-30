@@ -66,19 +66,12 @@ def _own_product(db: Session, seller_id: UUID, product_id: str) -> Product:
 
 
 def _assert_no_pending_orders(db: Session, product_id) -> None:
-    pending = (
-        db.query(Order)
-        .join(OrderItem)
-        .filter(
-            OrderItem.product_id == product_id,
-            Order.status.in_(["pending", "processing"]),
-        )
-        .first()
-    )
-    if pending:
+    from core.fulfillment_service import fulfillment_service
+
+    if fulfillment_service.product_has_open_orders(db, product_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This product has pending orders and cannot be changed right now",
+            detail="This product has open orders and cannot be changed right now",
         )
 
 
