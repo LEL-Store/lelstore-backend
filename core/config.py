@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     ALGORITHM: str
 
+    # Application-level encryption for sensitive PII (seller ID numbers).
+    # Comma-separated Fernet keys allow rotation: the first key encrypts new
+    # values, and all listed keys are tried when decrypting old values.
+    PII_ENCRYPTION_KEY: str = ""
+
     # Google Sign-In
     GOOGLE_CLIENT_ID: str = ""
 

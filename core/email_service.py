@@ -45,6 +45,7 @@ _INTERNAL_DATA_KEYS = {
     "resolution",
     "resolution_notes",
     "context",
+    "template",
 }
 
 # Substrings that mark a data value as a currency amount for generic rendering.
@@ -472,6 +473,62 @@ class EmailService:
                 f"Welcome to {self.from_name}!\n\n"
                 f"Your email has been verified. Your account is now active."
             ),
+        )
+        return html, text
+
+    def render_seller_registration_admin_email(
+        self,
+        *,
+        business_name: str,
+        seller_type: str,
+        account_email: str,
+        full_name: str = "",
+        phone: str = "",
+        user_name: str = "Admin",
+    ) -> tuple[str, str]:
+        type_label = (seller_type or "seller").replace("_", " ").title()
+        rows = [
+            ("Business Name", business_name or "—"),
+            ("Seller Type", type_label),
+            ("Full Name", full_name or "—"),
+            ("Account Email", account_email or "—"),
+            ("Phone", phone or "—"),
+        ]
+        details_html = _details_card(rows, BRAND)
+        body = (
+            f'<p style="color:#374151;font-size:15px;line-height:1.6;margin:0 0 16px">'
+            f"A new seller has registered on <strong>{escape(self.from_name)}</strong> "
+            f"and is awaiting onboarding and KYC review.</p>"
+            + details_html
+            + f'<p style="color:#6b7280;font-size:14px;line-height:1.6;margin:16px 0 0">'
+            f"Open the seller review queue to track their onboarding and verification progress.</p>"
+        )
+        admin_url = f"{settings.FRONTEND_URL.rstrip('/')}/admin/sellers"
+        html = _base_html(
+            from_name=self.from_name,
+            icon="🏪",
+            header_title="New Seller Registration",
+            header_subtitle="A new seller account needs review",
+            greeting=f"Hello {user_name},",
+            body_html=body,
+            cta_html=_cta_button(admin_url, "Review Seller"),
+        )
+        text_lines = [
+            f"A new seller has registered on {self.from_name} and is awaiting onboarding and KYC review.",
+            "",
+            f"Business Name: {business_name or '—'}",
+            f"Seller Type: {type_label}",
+            f"Full Name: {full_name or '—'}",
+            f"Account Email: {account_email or '—'}",
+            f"Phone: {phone or '—'}",
+            "",
+            f"Review sellers: {admin_url}",
+        ]
+        text = _base_text(
+            from_name=self.from_name,
+            title="New Seller Registration",
+            greeting=f"Hello {user_name},",
+            body="\n".join(text_lines),
         )
         return html, text
 
@@ -1592,6 +1649,16 @@ class EmailService:
         self, notification_type: str, title: str, message: str, user_name: str, d: dict
     ) -> Optional[tuple[str, str]]:
         """Return a specific template render, or None to use the generic fallback."""
+        if d.get("template") == "seller_registration":
+            return self.render_seller_registration_admin_email(
+                business_name=d.get("business_name") or "",
+                seller_type=d.get("seller_type") or "seller",
+                account_email=d.get("email") or "",
+                full_name=d.get("full_name") or "",
+                phone=d.get("phone") or "",
+                user_name=user_name,
+            )
+
         if notification_type == "inspection_confirmed":
             return self.render_inspection_confirmed_email(
                 user_name=user_name,

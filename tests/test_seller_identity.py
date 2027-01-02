@@ -7,9 +7,10 @@ most: sellers cannot buy, and sellers cannot promote themselves.
 
 from uuid import uuid4
 
+from core import tasks
 from core.auth import create_access_token, decode_token
 from core.config import settings
-from core.model import StoreProfile, User
+from core.model import Notification, StoreProfile, User
 from core.store_service import get_main_store, get_main_store_id
 
 PASSWORD = "SellerPass1!"
@@ -73,6 +74,87 @@ def test_seller_registration_rejects_duplicate_email(client):
     duplicate = _register(client, email=email)
     assert duplicate.status_code == 400
     assert "already registered" in duplicate.text.lower()
+
+
+def test_seller_registration_sends_distinct_admin_email(client, db, monkeypatch):
+    admin = User(
+        email=f"admin-{uuid4().hex[:8]}@example.com",
+        role="admin",
+        hashed_password="x",
+        email_verified=True,
+    )
+    db.add(admin)
+    db.commit()
+    db.refresh(admin)
+
+    emails = []
+    monkeypatch.setattr(
+        tasks.send_notification_email,
+        "delay",
+        lambda **kwargs: emails.append(kwargs),
+    )
+
+    email = f"seller-{uuid4().hex[:8]}@example.com"
+    response = _register(
+        client,
+        email=email,
+        business_name="Ada's Gadgets",
+        seller_type="retailer",
+    )
+    assert response.status_code == 201, response.text
+
+    admin_emails = [item for item in emails if item.get("to_email") == admin.email]
+    assert len(admin_emails) == 1
+    sent = admin_emails[0]
+    assert sent["subject"] == "New Seller Registration"
+    assert "Ada&#x27;s Gadgets" in sent["html_body"]
+    assert "Retailer" in sent["html_body"]
+    assert email in sent["html_body"]
+    assert "08012345678" in sent["html_body"]
+    assert "/admin/sellers" in sent["html_body"]
+    assert "New User Registration" not in sent["subject"]
+
+    db.expire_all()
+    admin_notes = db.query(Notification).filter(Notification.user_id == admin.id).all()
+    assert len(admin_notes) == 1
+    assert admin_notes[0].title == "New Seller Registration"
+    assert "registered as a new retailer seller" in admin_notes[0].message
+
+
+def test_customer_registration_admin_email_unchanged(client, db, monkeypatch):
+    admin = User(
+        email=f"admin-{uuid4().hex[:8]}@example.com",
+        role="admin",
+        hashed_password="x",
+        email_verified=True,
+    )
+    db.add(admin)
+    db.commit()
+    db.refresh(admin)
+
+    emails = []
+    monkeypatch.setattr(
+        tasks.send_notification_email,
+        "delay",
+        lambda **kwargs: emails.append(kwargs),
+    )
+
+    email = f"customer-{uuid4().hex[:8]}@example.com"
+    response = client.post(
+        "/auth/register/customer",
+        json={
+            "email": email,
+            "password": PASSWORD,
+            "full_name": "Ada Customer",
+            "phone": "08012345678",
+        },
+    )
+    assert response.status_code == 201, response.text
+
+    admin_emails = [item for item in emails if item.get("to_email") == admin.email]
+    assert len(admin_emails) == 1
+    assert admin_emails[0]["subject"] == "New User Registration"
+    assert "New Seller Registration" not in admin_emails[0]["html_body"]
 
 
 def test_seller_registration_honeypot_blocks(client, db):

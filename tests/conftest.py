@@ -33,6 +33,7 @@ os.environ["ENVIRONMENT"] = "test"
 os.environ["SECRET_KEY"] = "test-secret-key-not-for-production"
 os.environ["REFRESH_SECRET_KEY"] = "test-refresh-secret-not-for-production"
 os.environ["ALGORITHM"] = "HS256"
+os.environ["PII_ENCRYPTION_KEY"] = "cl0TjCIi8-QFJ8LZpg3kcVFr99RBYb1RkkZaMsIhAS4="
 os.environ["ALLOWED_ORIGINS"] = '["http://localhost"]'
 os.environ["LOG_TO_CONSOLE"] = "False"
 os.environ["SEND_LOGIN_EMAIL"] = "False"

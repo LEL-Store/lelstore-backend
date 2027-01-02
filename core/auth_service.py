@@ -46,6 +46,10 @@ class AuthService:
 
         Returns user ID
         """
+        # Callers sometimes pass the role as a plain string value.
+        if isinstance(role, str) and not isinstance(role, UserRole):
+            role = UserRole(role)
+
         # Prevent admin creation via public endpoint
         if role == UserRole.ADMIN:
             raise HTTPException(status_code=403, detail="Cannot register as admin")
@@ -141,17 +145,40 @@ class AuthService:
             print(f"Failed to create welcome notification: {e}")
 
         try:
-            system_settings_service.notify_admins(
-                db=db,
-                event_key="new_user",
-                title="New User Registration",
-                message=f"A new {role.value} account was created for {email}.",
-                data={
-                    "user_id": str(user.id),
-                    "email": email,
-                    "role": role.value,
-                },
-            )
+            if role == UserRole.SELLER:
+                business_name = seller_profile["business_name"]
+                seller_type = seller_type or "seller"
+                system_settings_service.notify_admins(
+                    db=db,
+                    event_key="new_user",
+                    title="New Seller Registration",
+                    message=(
+                        f"{business_name} registered as a new "
+                        f"{seller_type.replace('_', ' ')} seller."
+                    ),
+                    data={
+                        "template": "seller_registration",
+                        "user_id": str(user.id),
+                        "email": email,
+                        "role": role.value,
+                        "seller_type": seller_type,
+                        "business_name": business_name,
+                        "full_name": full_name,
+                        "phone": phone,
+                    },
+                )
+            else:
+                system_settings_service.notify_admins(
+                    db=db,
+                    event_key="new_user",
+                    title="New User Registration",
+                    message=f"A new {role.value} account was created for {email}.",
+                    data={
+                        "user_id": str(user.id),
+                        "email": email,
+                        "role": role.value,
+                    },
+                )
         except Exception as e:
             print(f"Failed to notify admins about new user: {e}")
 

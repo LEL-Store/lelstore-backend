@@ -3,6 +3,8 @@
 from pathlib import Path
 from uuid import uuid4
 
+from sqlalchemy import text
+
 from core.auth import create_access_token
 from core.config import settings
 from core.model import DeliveryState, SellerKycDocument, User
@@ -691,6 +693,35 @@ def test_seller_saves_identity_details_and_document(client, db):
     assert replaced.json()["document"]["original_filename"] == "passport.pdf"
     download = client.get("/seller/kyc/identity/document", headers=_auth(token))
     assert download.content == b"%PDF-1.4 passport"
+
+
+def test_seller_id_number_is_encrypted_at_rest(client, db):
+    token, seller_id, _ = _register(client, db)
+    id_number = "98765432109"
+
+    saved = _identity(client, token, id_number=id_number)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["id_number"] == id_number
+
+    raw = db.execute(
+        text(
+            "SELECT id_number FROM store_profiles "
+            "WHERE id = CAST(:seller_id AS uuid)"
+        ),
+        {"seller_id": seller_id},
+    ).scalar_one()
+    assert raw != id_number
+    assert id_number not in raw
+    assert raw.startswith("gAAAAA")
+
+    # Authorized seller and admin reads decrypt transparently.
+    overview = client.get("/seller/kyc", headers=_auth(token)).json()
+    assert overview["identity"]["id_number"] == id_number
+
+    admin = _admin_token(db)
+    detail = client.get(f"/admin/sellers/{seller_id}", headers=_auth(admin))
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["identity"]["id_number"] == id_number
 
 
 def test_identity_validation_and_privacy(client, db):

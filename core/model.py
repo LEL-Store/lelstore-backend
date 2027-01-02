@@ -6,6 +6,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship
 
+from core.pii_crypto import EncryptedString
+
 # ---------------- USERS ----------------
 
 
@@ -238,7 +240,7 @@ class StoreProfile(Base):
     full_legal_name = Column(String(255), nullable=True)
     date_of_birth = Column(Date, nullable=True)
     id_type = Column(String(50), nullable=True)
-    id_number = Column(String(100), nullable=True)
+    id_number = Column(EncryptedString(), nullable=True)
     identity_document_storage_key = Column(String(512), nullable=True)
     identity_document_filename = Column(String(255), nullable=True)
     identity_document_content_type = Column(String(100), nullable=True)
